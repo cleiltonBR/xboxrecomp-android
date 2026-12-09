@@ -1,9 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
-        android:name="com.chaquo.python.android.PyApplication"
         android:label="XboxRecomp Proof"
         android:theme="@android:style/Theme.Material.Light">
+        <!-- Sem android:name="...PyApplication": o PyApplication chama
+             Python.start() no onCreate() da Application, NA THREAD PRINCIPAL,
+             e na primeira abertura a extracao do Python bloqueia a UI por
+             segundos — a Activity nem chega a ser criada e a tela fica em
+             branco (so a barra de titulo aparece). O Python aqui e iniciado
+             numa thread de fundo pela MainActivity, depois que a tela com o
+             texto inicial ja esta visivel. -->
         <activity
             android:name=".MainActivity"
             android:exported="true">
