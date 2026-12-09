@@ -1,0 +1,181 @@
+name: Package game (XboxRecomp)
+
+# Empacotamento do jogo recompilado no aparelho (passo 6, alternativa B).
+#
+# COMO DISPARAR: o app XboxRecomp, botao "Enviar para empacotar", sobe o C
+# gerado para games/<slug>/ (recompiled.c + recomp_dispatch.c +
+# recomp_functions.h) e dispara este workflow via workflow_dispatch
+# (POST .../actions/workflows/android-package-game.yml/dispatches, 204).
+# Tambem pode ser disparado a mao na aba Actions, informando o slug.
+#
+# O QUE ESTE WORKFLOW FAZ (v1):
+#   1. Le o C gerado de games/<slug>/.
+#   2. Clona o XboxRecomp v0.19.0 e aplica runtime-patches/android-0.19.0.patch
+#      (as adaptacoes Android dos passos 1-3: OpenSSL morto, guards
+#      __ANDROID__ no win32_compat.c, ramos ANDROID sem SDL2, AAudio,
+#      EGL/GLESv3) — validado localmente: o patch aplica limpo num clone
+#      v0.19.0 virgem.
+#   3. Compila as 9 libs do runtime com o NDK (mesmos comandos do
+#      full-build3.sh do passo 3, validados: 55/55 arquivos) e o C gerado
+#      com o clang ARM64 (API 26), e linka libgame.so. Comandos validados
+#      localmente no passo 6 (recompiled.c do XBE sintetico + dispatch +
+#      stub manual): link exit 0, recomp_lookup e recomp_lookup_manual
+#      definidos, unico indefinido nao-sistema e memfd_create (weak,
+#      residuo conhecido do passo 2).
+#   4. Publica o artefato game-<slug>-native (libgame.so + C gerado + log).
+#
+# O QUE ESTE WORKFLOW NAO FAZ (v1, de proposito): montar o APK do jogo.
+# O APK precisa do app jogador (Activity + EGL + JNI + entrada de toque/
+# gamepad + audio) — o scaffold dele nao existe ainda; e o passo 7. Sem
+# ele nao ha o que empacotar: um APK sem Activity nao abre jogo nenhum.
+# Quando o scaffold existir, este workflow ganha o passo Gradle que
+# empacota libgame.so nele e publica o APK.
+#
+# NOTA: recomp_lookup_manual vem de um stub gerado aqui (retorna NULL).
+# O arquivo manual de cada jogo (template recomp_manual.c) o substitui
+# quando o jogo tiver o seu — o stub so existe para o link validar.
+
+on:
+  workflow_dispatch:
+    inputs:
+      game:
+        description: "Game slug (pasta em games/)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-game-${{ inputs.game }}
+  cancel-in-progress: true
+
+jobs:
+  build-native:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install required Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Check generated C exists
+        run: |
+          set -euo pipefail
+          for f in recompiled.c recomp_dispatch.c recomp_functions.h; do
+            test -f "games/${{ inputs.game }}/$f" \
+              || { echo "Falta games/${{ inputs.game }}/$f"; exit 1; }
+          done
+          ls -l "games/${{ inputs.game }}/"
+
+      - name: Clone XboxRecomp 0.19.0 and apply Android patches
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.19.0 \
+            https://github.com/Sp00nzNet/xboxrecomp.git "$RUNNER_TEMP/xboxrecomp"
+          cd "$RUNNER_TEMP/xboxrecomp"
+          git apply "$GITHUB_WORKSPACE/runtime-patches/android-0.19.0.patch"
+          git status --short
+
+      - name: Build runtime libs (NDK, arm64-v8a, API 26)
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TC/aarch64-linux-android26-clang"
+          AR="$TC/llvm-ar"
+          RANLIB="$TC/llvm-ranlib"
+          SRC="$RUNNER_TEMP/xboxrecomp/src"
+          OBJ="$RUNNER_TEMP/obj"
+          LIB="$RUNNER_TEMP/lib"
+          mkdir -p "$OBJ" "$LIB"
+          CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Isrc/src -Isrc/src/kernel -Isrc/src/platform -Isrc/src/audio -Isrc/src/nv2a -Isrc/src/d3d -Isrc/src/apu -Isrc/src/input -Isrc/src/video"
+          cd "$SRC"
+          FILES=$(find kernel audio nv2a usb platform -name '*.c' | sort)
+          FILES="$FILES
+          apu/apu_core.c apu/apu_vp.c apu/apu_dsp.c apu/apu_mmio_hook.c apu/apu_xaudio2.c apu/apu_wav.c apu/apu_aaudio.c
+          d3d/d3d8_gl.c
+          input/xinput_device.c input/keyboard.c input/input_map.c
+          video/video_player.c video/video_pump.c video/fb_present.c video/fb_present_android.c"
+          # shellcheck disable=SC2086
+          for f in $FILES; do
+            out="$OBJ/$(echo "$f" | tr '/' '_').o"
+            $CC $CFLAGS -c "src/$f" -o "$out"
+          done
+          ( cd "$OBJ" && \
+            $AR rcs "$LIB/libxbox_kernel.a" kernel_*.c.o && \
+            $AR rcs "$LIB/libxbox_nv2a.a" nv2a_*.c.o && \
+            $AR rcs "$LIB/libxbox_dsound.a" audio_*.c.o && \
+            $AR rcs "$LIB/libxbox_usb.a" usb_*.c.o && \
+            $AR rcs "$LIB/libplatform.a" platform_*.c.o && \
+            $AR rcs "$LIB/libxbox_apu.a" apu_*.c.o && \
+            $AR rcs "$LIB/libxbox_d3d8.a" d3d_*.c.o && \
+            $AR rcs "$LIB/libxbox_input.a" input_*.c.o && \
+            $AR rcs "$LIB/libxbox_video.a" video_*.c.o )
+          $RANLIB "$LIB"/*.a
+          ls -l "$LIB"
+
+      - name: Compile generated C and link libgame.so
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TC/aarch64-linux-android26-clang"
+          SRC="$RUNNER_TEMP/xboxrecomp"
+          GAME="$GITHUB_WORKSPACE/games/${{ inputs.game }}"
+          OUT="$RUNNER_TEMP/game-out"
+          mkdir -p "$OUT"
+          # Stub temporario de recomp_lookup_manual (ver cabecalho).
+          cat > "$OUT/recomp_manual_stub.c" <<'EOF'
+          #include <stdint.h>
+          typedef void (*recomp_func_t)(void);
+          recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return 0; }
+          EOF
+          $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" -I"$GAME" \
+            -c "$GAME/recompiled.c" -o "$OUT/recompiled.o"
+          $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" -I"$GAME" \
+            -c "$GAME/recomp_dispatch.c" -o "$OUT/dispatch.o"
+          $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" \
+            -c "$OUT/recomp_manual_stub.c" -o "$OUT/manual.o"
+          $CC -shared "$OUT/recompiled.o" "$OUT/dispatch.o" "$OUT/manual.o" \
+            -o "$OUT/libgame.so" \
+            -Wl,--whole-archive "$RUNNER_TEMP/lib/libxbox_kernel.a" \
+            "$RUNNER_TEMP/lib/libxbox_nv2a.a" \
+            "$RUNNER_TEMP/lib/libxbox_dsound.a" \
+            "$RUNNER_TEMP/lib/libxbox_usb.a" \
+            "$RUNNER_TEMP/lib/libplatform.a" \
+            "$RUNNER_TEMP/lib/libxbox_apu.a" \
+            "$RUNNER_TEMP/lib/libxbox_d3d8.a" \
+            "$RUNNER_TEMP/lib/libxbox_input.a" \
+            "$RUNNER_TEMP/lib/libxbox_video.a" \
+            -Wl,--no-whole-archive \
+            -lm -llog -landroid -laaudio -lEGL -lGLESv3
+          file "$OUT/libgame.so"
+          ls -l "$OUT/libgame.so"
+          echo "--- recomp_lookup* definidos? ---"
+          "$TC/llvm-nm" -D "$OUT/libgame.so" | grep -E "recomp_lookup|recomp_dispatch_init" || exit 1
+          echo "--- indefinidos nao-sistema (esperado: so memfd_create, weak) ---"
+          "$TC/llvm-nm" -D --undefined-only "$OUT/libgame.so" \
+            | awk '{print $NF}' | grep -v "@LIBC" \
+            | grep -v -E "^(AAudio|ASharedMemory|egl|gl|ANative|__)" | sort -u
+          cp "$GAME/recompiled.c" "$GAME/recomp_dispatch.c" \
+            "$GAME/recomp_functions.h" "$OUT/"
+
+      - name: Upload game native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-${{ inputs.game }}-native
+          path: ${{ runner.temp }}/game-out/
+          if-no-files-found: error
