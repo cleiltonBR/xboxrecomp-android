@@ -40,8 +40,9 @@ import java.io.File;
  * (empacotados no APK ou importados) e decisao da 7d; sem jogo, o
  * jogador mostra o status e a tela de espera EGL.
  *
- * Servico em primeiro plano e audio end-to-end (7c) ainda nao existem
- * aqui.
+ * Servico em primeiro plano (7d) ainda nao existe aqui. Audio
+ * end-to-end (7c) existe: o JNI desliga a APU no shutdown, e o status
+ * mostra o estado do AAudio (ativo, frames tocados, underruns).
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 

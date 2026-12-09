@@ -27,10 +27,10 @@ index 7e96f14..84dc8ff 100644
  endif()
 diff --git a/src/apu/apu_aaudio.c b/src/apu/apu_aaudio.c
 new file mode 100644
-index 0000000..2de48ad
+index 0000000..a7cb68b
 --- /dev/null
 +++ b/src/apu/apu_aaudio.c
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,346 @@
 +/*
 + * Android AAudio output backend for the MCPX APU mixer.
 + *
@@ -38,8 +38,18 @@ index 0000000..2de48ad
 + * bounded single-producer/single-consumer ring on its real-time callback.
 + * The callback never allocates, locks, or logs; a short queue is padded with
 + * silence and counted as an underrun.
++ *
++ * Stream lifecycle (7c): AAudio calls the registered error callback when the
++ * stream is disconnected (audio device change, headset plug/unplug, audio
++ * server restart). Without it, the disconnect is silent: the data callback
++ * stops, xa2_is_active() stays 1, and the mixer keeps submitting into a
++ * ring nobody drains. The error callback reopens the stream in place; the
++ * ring keeps its positions, so samples the old stream never played are
++ * still queued and the new stream resumes from them. Open/close/restart
++ * are serialised by g_stream_lock; the data callback never takes it.
 + */
 +#include <aaudio/AAudio.h>
++#include <pthread.h>
 +#include <stdatomic.h>
 +#include <stdint.h>
 +#include <stdio.h>
@@ -60,12 +70,14 @@ index 0000000..2de48ad
 +#endif
 +
 +static AAudioStream *g_stream;
++static pthread_mutex_t g_stream_lock = PTHREAD_MUTEX_INITIALIZER;
 +static _Atomic int g_initialized;
 +static _Atomic uint_fast64_t g_write_pos;
 +static _Atomic uint_fast64_t g_read_pos;
 +static _Atomic uint_fast64_t g_frames_submitted;
 +static _Atomic uint_fast64_t g_samples_played;
 +static _Atomic unsigned g_underruns;
++static _Atomic unsigned g_restarts;
 +static _Atomic int g_dry = 1;
 +static int16_t g_ring[AA2_RING_FRAMES * AA2_CHANNELS];
 +static int g_buffer_samples = AA2_DEFAULT_BURST;
@@ -117,21 +129,17 @@ index 0000000..2de48ad
 +    return AAUDIO_CALLBACK_RESULT_CONTINUE;
 +}
 +
-+int xa2_init(void)
++/* Open the output stream and start it. Called with g_stream_lock held, by
++ * xa2_init() and by the error callback on a disconnect. Returns 1 on
++ * success, 0 on failure (g_stream left NULL). */
++static void aa2_error_callback(AAudioStream *stream, void *user_data,
++                               aaudio_result_t error);
++
++static int aa2_open_stream(void)
 +{
 +    AAudioStreamBuilder *builder = NULL;
 +    aaudio_result_t result;
 +    int32_t burst;
-+
-+    if (atomic_load_explicit(&g_initialized, memory_order_acquire))
-+        return 1;
-+
-+    atomic_store(&g_write_pos, 0);
-+    atomic_store(&g_read_pos, 0);
-+    atomic_store(&g_frames_submitted, 0);
-+    atomic_store(&g_samples_played, 0);
-+    atomic_store(&g_underruns, 0);
-+    atomic_store(&g_dry, 1);
 +
 +    result = AAudio_createStreamBuilder(&builder);
 +    if (result != AAUDIO_OK || !builder) {
@@ -149,6 +157,7 @@ index 0000000..2de48ad
 +    /* Usage and content type default to MEDIA and MUSIC. The explicit
 +     * setters were added in Android API 28, while this backend targets API 26. */
 +    AAudioStreamBuilder_setDataCallback(builder, aa2_data_callback, NULL);
++    AAudioStreamBuilder_setErrorCallback(builder, aa2_error_callback, NULL);
 +
 +    result = AAudioStreamBuilder_openStream(builder, &g_stream);
 +    AAudioStreamBuilder_delete(builder);
@@ -193,14 +202,90 @@ index 0000000..2de48ad
 +        return 0;
 +    }
 +
-+    atomic_store_explicit(&g_initialized, 1, memory_order_release);
 +    fprintf(stderr, "[AAudio] output active: 48 kHz stereo PCM16, %d-frame burst, %d bursts\n",
 +            g_buffer_samples, AA2_BUFFER_COUNT);
 +    return 1;
 +}
 +
++/* AAudio invokes this on its own thread (never the data-callback thread)
++ * when the stream dies. Only AAUDIO_ERROR_DISCONNECTED is restartable:
++ * the stream is closed and reopened in place. Anything else is logged
++ * and left alone -- restarting on an error we caused ourselves could
++ * loop. A restart that fails clears g_initialized, so the mixer stops
++ * submitting into a dead ring; the next xa2_init() (next game start)
++ * can open a fresh stream. */
++static void aa2_error_callback(AAudioStream *stream, void *user_data,
++                               aaudio_result_t error)
++{
++    (void)user_data;
++    if (error != AAUDIO_ERROR_DISCONNECTED) {
++        fprintf(stderr, "[AAudio] stream error (not a disconnect): %s\n",
++                AAudio_convertResultToText(error));
++        return;
++    }
++    pthread_mutex_lock(&g_stream_lock);
++    if (stream != g_stream
++            || !atomic_load_explicit(&g_initialized, memory_order_acquire)) {
++        /* Stale callback (stream already closed by xa2_shutdown), or
++         * init already failed: nothing to restart. */
++        pthread_mutex_unlock(&g_stream_lock);
++        return;
++    }
++    unsigned restarts =
++        atomic_fetch_add_explicit(&g_restarts, 1, memory_order_relaxed) + 1;
++    fprintf(stderr, "[AAudio] stream disconnected; restarting (restart #%u)\n",
++            restarts);
++    AAudioStream *old = g_stream;
++    g_stream = NULL;
++    if (old) {
++        AAudioStream_requestStop(old);
++        AAudioStream_close(old);
++    }
++    /* Keep the ring positions: samples the old stream never played are
++     * still queued and the new stream resumes from them. Only the dry
++     * flag is reset, so the disconnect gap is not counted as an
++     * underrun. */
++    atomic_store_explicit(&g_dry, 1, memory_order_relaxed);
++    if (!aa2_open_stream()) {
++        atomic_store_explicit(&g_initialized, 0, memory_order_release);
++        fprintf(stderr,
++                "[AAudio] restart failed; audio output is off until the next xa2_init\n");
++    }
++    pthread_mutex_unlock(&g_stream_lock);
++}
++
++int xa2_init(void)
++{
++    if (atomic_load_explicit(&g_initialized, memory_order_acquire))
++        return 1;
++
++    pthread_mutex_lock(&g_stream_lock);
++    if (atomic_load_explicit(&g_initialized, memory_order_acquire)) {
++        pthread_mutex_unlock(&g_stream_lock);
++        return 1;
++    }
++
++    atomic_store(&g_write_pos, 0);
++    atomic_store(&g_read_pos, 0);
++    atomic_store(&g_frames_submitted, 0);
++    atomic_store(&g_samples_played, 0);
++    atomic_store(&g_underruns, 0);
++    atomic_store(&g_restarts, 0);
++    atomic_store(&g_dry, 1);
++
++    if (!aa2_open_stream()) {
++        pthread_mutex_unlock(&g_stream_lock);
++        return 0;
++    }
++
++    atomic_store_explicit(&g_initialized, 1, memory_order_release);
++    pthread_mutex_unlock(&g_stream_lock);
++    return 1;
++}
++
 +void xa2_shutdown(void)
 +{
++    pthread_mutex_lock(&g_stream_lock);
 +    AAudioStream *stream = g_stream;
 +
 +    atomic_store_explicit(&g_initialized, 0, memory_order_release);
@@ -214,6 +299,7 @@ index 0000000..2de48ad
 +    atomic_store(&g_frames_submitted, 0);
 +    atomic_store(&g_samples_played, 0);
 +    atomic_store(&g_dry, 1);
++    pthread_mutex_unlock(&g_stream_lock);
 +}
 +
 +int xa2_is_active(void)

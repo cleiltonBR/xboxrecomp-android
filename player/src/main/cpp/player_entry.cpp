@@ -13,11 +13,13 @@
 // `llvm-nm -D libgame.so | grep recomp_lookup|recomp_dispatch_init`).
 // O mesmo jogador serve a qualquer jogo: so a libgame.so muda.
 //
-// O que o jogador NAO faz (fases seguintes): audio end-to-end alem
-// do bootstrap da APU (7c), APK do jogo (7d), polling/download no tool
-// app (7e). Sem SDL2, sem Vulkan. Entrada de toque/gamepad (7b) existe:
-// PadState + TouchControls + GamepadInput em Java, nativeSetPadState
-// aqui, provedor player_pad_* no ramo ANDROID de xinput_device.c.
+// O que o jogador NAO faz (fases seguintes): APK do jogo (7d),
+// polling/download no tool app (7e). Sem SDL2, sem Vulkan. Entrada de
+// toque/gamepad (7b) existe: PadState + TouchControls + GamepadInput em
+// Java, nativeSetPadState aqui, provedor player_pad_* no ramo ANDROID de
+// xinput_device.c. Audio end-to-end (7c) existe: error callback + restart
+// do stream AAudio no runtime (patch v2), shutdown da APU no
+// shutdownRuntimeLocked, e estado do audio no nativeStatus().
 //
 // Adaptado do native_entry.cpp do port MOH (branch android-port-playable,
 // head bc64336): mesma ordem de bootstrap, mesmo padrao de surface
@@ -156,6 +158,10 @@ typedef void (*set_egl_surface_fn)(void* display, void* surface,
                                    int width, int height);
 typedef void (*pad_set_fn)(uint16_t buttons, const uint8_t analog[8],
                            int16_t lx, int16_t ly, int16_t rx, int16_t ry);
+typedef void (*apu_shutdown_fn)(void* apu_state);
+typedef int (*xa2_active_fn)(void);
+typedef unsigned (*xa2_underruns_fn)(void);
+typedef uint64_t (*xa2_played_fn)(void);
 
 struct RuntimeApi {
     memory_layout_init_fn memory_layout_init = nullptr;
@@ -177,10 +183,20 @@ struct RuntimeApi {
     posix_mmio_fault_fn posix_mmio_fault = nullptr;
     set_egl_surface_fn set_egl_surface = nullptr;
     pad_set_fn pad_set = nullptr;  // opcional: so existe a partir da 7b
+    // Audio (7c), todos opcionais: uma libgame.so antiga nao os exporta
+    // e o jogo roda sem diagnostico de audio, em vez de abortar o boot.
+    apu_shutdown_fn apu_shutdown = nullptr;
+    xa2_active_fn xa2_is_active = nullptr;
+    xa2_underruns_fn xa2_underruns = nullptr;
+    xa2_played_fn xa2_samples_played = nullptr;
 };
 
 static void* g_libgame_handle = nullptr;
 static RuntimeApi g_rt;
+// Estado da APU devolvido por mcpx_apu_init_standalone (7c): guardado
+// aqui para o shutdown (mcpx_apu_shutdown) -- o *g_rt.apu_state_ptr e o
+// global lido pelo hook MMIO, este e o ponteiro para o teardown.
+static void* g_apu_state_instance = nullptr;
 
 // Entrada (7b): o estado do pad 0 escrito pela UI (toque/gamepad) antes
 // da libgame.so existir fica aqui e e descarregado no resolve_runtime().
@@ -276,6 +292,28 @@ static bool resolve_runtime(void) {
             "Runtime: dlsym(g_apu_state) failed in libgame.so");
         g_runtime_status = "libgame.so is missing g_apu_state";
         return false;
+    }
+    // Audio (7c): todos opcionais, mesmo padrao do pad_set. Uma
+    // libgame.so empacotada antes da 7c nao os exporta; o jogo roda
+    // igual, so sem o shutdown da APU nem o estado de audio no status.
+    dlerror();
+    g_rt.apu_shutdown = reinterpret_cast<apu_shutdown_fn>(
+        dlsym(g_libgame_handle, "mcpx_apu_shutdown"));
+    dlerror();
+    g_rt.xa2_is_active = reinterpret_cast<xa2_active_fn>(
+        dlsym(g_libgame_handle, "xa2_is_active"));
+    dlerror();
+    g_rt.xa2_underruns = reinterpret_cast<xa2_underruns_fn>(
+        dlsym(g_libgame_handle, "xa2_underruns"));
+    dlerror();
+    g_rt.xa2_samples_played = reinterpret_cast<xa2_played_fn>(
+        dlsym(g_libgame_handle, "xa2_samples_played"));
+    if (g_rt.apu_shutdown && g_rt.xa2_is_active && g_rt.xa2_underruns &&
+        g_rt.xa2_samples_played) {
+        appendPlayerLog("Runtime: audio API resolved (mcpx_apu_shutdown, xa2_*)");
+    } else {
+        appendPlayerLog("Runtime: audio API not in libgame.so "
+                        "(packaging build before 7c); no APU shutdown, no audio status");
     }
     g_libgame_loaded = true;
     appendPlayerLog("Runtime: libgame.so loaded, all entry points resolved");
@@ -405,6 +443,26 @@ static void shutdownRuntimeLocked() {
         appendPlayerLog("Runtime: nothing to shut down (libgame not loaded)");
         return;
     }
+    // Audio (7c): desliga a APU ANTES do kernel e da memoria. O
+    // mcpx_apu_shutdown junta a frame thread da APU (que le a RAM
+    // guest) e fecha o stream AAudio; sem ele, o stream ficava aberto
+    // depois da saida do jogo e uma segunda tentativa de boot criava
+    // uma segunda instancia da APU por cima da primeira (duas threads
+    // submetendo no mesmo ring). O upstream e o MOH tambem nao chamam
+    // -- no desktop o processo morre, no MOH o jogo nao reinicia no
+    // mesmo processo -- mas o jogador permite retry, entao aqui e
+    // necessario. Ordem: APU -> kernel -> memoria.
+    if (g_apu_state_instance) {
+        if (g_rt.apu_shutdown) {
+            g_rt.apu_shutdown(g_apu_state_instance);
+            appendPlayerLog("Audio: APU shut down (AAudio stream closed)");
+        } else {
+            appendPlayerLog("Audio: APU shutdown unavailable "
+                            "(old libgame.so); AAudio stream left open");
+        }
+        g_apu_state_instance = nullptr;
+        if (g_rt.apu_state_ptr) *g_rt.apu_state_ptr = nullptr;
+    }
     if (g_kernel_started) {
         g_rt.kernel_shutdown();
         g_kernel_started = false;
@@ -484,7 +542,23 @@ static void initializeRuntimeLocked() {
         return;
     }
     *g_rt.apu_state_ptr = apu_state;
+    g_apu_state_instance = apu_state;
     appendPlayerLog("Runtime: emulated APU up");
+    // Audio (7c): o mcpx_apu_init_standalone devolve nao-NULL mesmo
+    // quando o xa2_init falha (cai no fallback waveOut, que no Android
+    // e um stub inerte -- o jogo roda mudo). Sem esta checagem, um
+    // AAudio morto so apareceria no log. O estado tambem vai para o
+    // nativeStatus(), para o teste de aparelho provar que ha som.
+    if (g_rt.xa2_is_active) {
+        if (g_rt.xa2_is_active()) {
+            appendPlayerLog("Audio: APU up, AAudio output active (48 kHz stereo)");
+        } else {
+            appendPlayerLog("Audio: APU up, but AAudio output INACTIVE -- "
+                            "game will run silent (see [AAudio]/[APU] lines above)");
+        }
+    } else {
+        appendPlayerLog("Audio: APU up; AAudio state unknown (old libgame.so)");
+    }
     logStep("END", "APU bootstrap");
 
     // Entrada: OHCI para o jogo enumerar um pad, e a camada de input.
@@ -866,18 +940,37 @@ Java_com_example_xboxrecompplayer_GameActivity_nativeSetPadState(
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_example_xboxrecompplayer_GameActivity_nativeStatus(
     JNIEnv* env, jobject) {
-    char message[512];
+    char message[768];
+    // Audio (7c): estado vivo do AAudio, para o teste de aparelho provar
+    // que ha som sem precisar ouvir: played sobe enquanto o jogo toca,
+    // underruns sobe quando o mixer passa fome. Sem APU iniciada, o
+    // audio ainda nao existe; sem os simbolos, a libgame.so e anterior
+    // a 7c. As leituras sao atomicas no runtime, seguras na UI thread.
+    char audio_info[160];
+    if (!g_apu_state_instance) {
+        snprintf(audio_info, sizeof(audio_info), "audio=not started");
+    } else if (g_rt.xa2_is_active && g_rt.xa2_samples_played &&
+               g_rt.xa2_underruns) {
+        snprintf(audio_info, sizeof(audio_info),
+                 "audio=%s played=%llu frames underruns=%u",
+                 g_rt.xa2_is_active() ? "active" : "INACTIVE",
+                 (unsigned long long)g_rt.xa2_samples_played(),
+                 g_rt.xa2_underruns());
+    } else {
+        snprintf(audio_info, sizeof(audio_info),
+                 "audio=unknown (old libgame.so)");
+    }
     const bool xbeReady =
         !g_xbe_image.empty() && g_xbe_entry && g_xbe_kernel_thunk;
     snprintf(message, sizeof(message),
              "stage=%d render_frames=%llu error=0x%08X libgame=%s. XBE %s "
-             "(%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
+             "(%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). %s",
              g_stage.load(), g_frames.load(),
              static_cast<unsigned int>(g_error.load()),
              g_libgame_loaded ? "loaded" : "not loaded",
              xbeReady ? "imported" : "not imported", g_xbe_bytes_cached,
              g_xbe_validation_cached, g_xbe_entry_cached, g_xbe_thunk_cached,
-             g_runtime_stage.load(), g_runtime_status.c_str());
+             g_runtime_stage.load(), g_runtime_status.c_str(), audio_info);
     return env->NewStringUTF(message);
 }
 

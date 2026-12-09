@@ -53,7 +53,14 @@ O que a tela do app mostra ao abrir (`proof.check()`):
   shoulders, Start/Back) e gamepad físico (`GamepadInput`: KeyEvent/
   MotionEvent), convergindo num `PadState` e indo ao runtime por
   `nativeSetPadState` -> provedor `player_pad_*` no ramo ANDROID de
-  `xinput_device.c` (patch). Ainda sem áudio end-to-end (7c) e sem APK
-  do jogo (7d). O workflow `android-proof.yml` atual só compila `:app`
-  — o `:player` só entra no CI quando o workflow for estendido (7d).
-  Detalhes em `PASSO7-7B-RESULTADO.md` (fora do repositório).
+  `xinput_device.c` (patch). Detalhes em `PASSO7-7B-RESULTADO.md`
+  (fora do repositório).
+- Passo 7c: áudio end-to-end — error callback no `apu_aaudio.c`
+  (patch) que reabre o stream AAudio quando ele desconecta (troca de
+  dispositivo de áudio, fone), shutdown da APU no `shutdownRuntimeLocked`
+  (antes do kernel e da memória; sem ele, o stream ficava aberto e um
+  retry criava uma segunda instância da APU), e o estado do áudio no
+  `nativeStatus()` (`audio=active played=N frames underruns=M`). Ainda
+  sem APK do jogo (7d). O workflow `android-proof.yml` atual só compila
+  `:app` — o `:player` só entra no CI quando o workflow for estendido
+  (7d). Detalhes em `PASSO7-7C-RESULTADO.md` (fora do repositório).
