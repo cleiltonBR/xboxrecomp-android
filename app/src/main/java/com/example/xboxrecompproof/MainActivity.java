@@ -165,6 +165,59 @@ public class MainActivity extends ComponentActivity {
                 v -> showTokenDialog());
 
         setContentView(root);
+        restorePreviousC();
+    }
+
+    // ---------- restaurar C gerado anterior ----------
+    // lastCFile/lastSlug sao so campos em memoria: ao atualizar o app o
+    // processo morre e os botoes voltavam desabilitados, obrigando a
+    // recompilar (~6 min) mesmo com os arquivos intactos em
+    // filesDir/recomp/<slug>/recomp/. Ao abrir, procura o diretorio de
+    // jogo mais recente com recompiled.c e restaura, habilitando
+    // Salvar/Partilhar/Enviar sem recompilar. O slug restaurado e o nome
+    // do diretorio — o mesmo usado em games/<slug>/ no empacotamento.
+    private void restorePreviousC() {
+        try {
+            File base = new File(getFilesDir(), "recomp");
+            File[] dirs = base.listFiles();
+            if (dirs == null) {
+                return;
+            }
+            File best = null;
+            File bestC = null;
+            long bestTime = -1;
+            for (File dir : dirs) {
+                if (!dir.isDirectory()) {
+                    continue;
+                }
+                File c = new File(new File(dir, "recomp"), "recompiled.c");
+                if (!c.isFile()) {
+                    c = new File(dir, "recompiled.c");
+                }
+                if (c.isFile() && c.lastModified() > bestTime) {
+                    best = dir;
+                    bestC = c;
+                    bestTime = c.lastModified();
+                }
+            }
+            if (bestC == null) {
+                return;
+            }
+            lastCFile = bestC;
+            lastSlug = best.getName();
+            lastTitle = lastSlug;
+            setWorking(false);
+            setText("C gerado anterior encontrado: " + lastSlug + " ("
+                    + lastCFile.length() / 1024 + " KB) - pronto para "
+                    + "salvar, partilhar ou enviar para empacotar, sem "
+                    + "recompilar.\n\nEscolha um XBE para recompilar outro "
+                    + "jogo, ou toque em \"Enviar para empacotar (GitHub "
+                    + "Actions)\" para empacotar este.");
+        } catch (Exception e) {
+            Log.w(TAG, "nao consegui restaurar o C anterior", e);
+            // sem C anterior: comportamento atual inalterado, botoes
+            // Salvar/Partilhar/Enviar continuam desabilitados
+        }
     }
 
     private Button button(LinearLayout root, String text,
