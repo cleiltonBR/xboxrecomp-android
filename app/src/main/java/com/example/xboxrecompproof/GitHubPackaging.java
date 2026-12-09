@@ -18,6 +18,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Empacotamento via GitHub Actions (passo 6, alternativa B).
@@ -84,9 +85,21 @@ public class GitHubPackaging {
                         .AES256_GCM);
     }
 
+    /** Chamado na thread de fundo para relatar o andamento do envio. */
+    public interface ProgressListener {
+        void onProgress(String msg);
+    }
+
     /** Sobe o C gerado e dispara o workflow. Devolve a URL das Actions. */
     public static String pushAndDispatch(Context ctx, File cFile,
                                         String slug) throws Exception {
+        return pushAndDispatch(ctx, cFile, slug, null);
+    }
+
+    public static String pushAndDispatch(Context ctx, File cFile,
+                                        String slug,
+                                        ProgressListener progress)
+            throws Exception {
         String token = getToken(ctx);
         if (token == null) {
             throw new Exception("Token do GitHub nao configurado. "
@@ -95,13 +108,23 @@ public class GitHubPackaging {
         // O link precisa dos 3 arquivos: o C, a tabela de dispatch
         // (recomp_lookup) e o header com as declaracoes. Todos vivem no
         // mesmo diretorio do C gerado.
+        int total = 3;
+        int done = 0;
+        note(progress, "A enviar recompiled.c ("
+                + (cFile.length() / 1024) + " KB) para o GitHub...");
         putFile(ctx, token, "games/" + slug + "/recompiled.c", cFile, slug);
+        note(progress, "recompiled.c enviado (" + (++done) + "/" + total
+                + ").");
         File dir = cFile.getParentFile();
         for (String extra : new String[]{"recomp_dispatch.c",
                 "recomp_functions.h"}) {
             File f = new File(dir, extra);
             if (f.isFile()) {
+                note(progress, "A enviar " + extra + " ("
+                        + (f.length() / 1024) + " KB)...");
                 putFile(ctx, token, "games/" + slug + "/" + extra, f, slug);
+                note(progress, extra + " enviado (" + (++done) + "/" + total
+                        + ").");
             }
         }
 
@@ -119,7 +142,25 @@ public class GitHubPackaging {
                 + "/actions/workflows/" + WORKFLOW;
     }
 
-    /** Cria ou atualiza um arquivo no repo via API de conteudo. */
+    private static void note(ProgressListener progress, String msg) {
+        if (progress != null) {
+            progress.onProgress(msg);
+        }
+    }
+
+    /** Cria ou atualiza um arquivo no repo via API de conteudo.
+     *
+     * O corpo do PUT e enviado por streaming: o arquivo nunca e carregado
+     * inteiro na memoria. A versao anterior fazia base64 do arquivo todo
+     * num byte[] (71 MB) + String base64 (~95 MB) + JSONObject com outra
+     * copia (~95 MB) — pico de ~260 MB que estourava o heap do app com
+     * OutOfMemoryError e crashava, porque o catch so pegava Exception.
+     * Aqui o JSON e escrito direto no OutputStream da conexao e o arquivo
+     * e codificado em base64 por blocos de 57 KB (multiplo de 3, para o
+     * base64 nao quebrar no meio do bloco); o pico fica em poucos KB.
+     * O tamanho exato do corpo e calculado antes (o base64 nao tem
+     * caracteres que precisem de escape JSON) e informado via
+     * setFixedLengthStreamingMode, para o GitHub aceitar o PUT. */
     private static void putFile(Context ctx, String token, String path,
                                 File f, String slug) throws Exception {
         // Se o arquivo ja existe, o PUT exige o sha atual.
@@ -134,32 +175,73 @@ public class GitHubPackaging {
                 throw e;
             }
         }
-        JSONObject body = new JSONObject();
-        body.put("message", "C gerado de " + slug + " (XboxRecomp app)");
-        body.put("content", base64File(f));
-        body.put("branch", "main");
-        if (sha != null) {
-            body.put("sha", sha);
-        }
-        api(ctx, token, "PUT",
+        String message = "C gerado de " + slug + " (XboxRecomp app)";
+        String prefix = "{\"message\":" + JSONObject.quote(message)
+                + ",\"content\":\"";
+        String suffix = "\",\"branch\":\"main\""
+                + (sha != null ? ",\"sha\":" + JSONObject.quote(sha) : "")
+                + "}";
+        byte[] prefixBytes = prefix.getBytes(StandardCharsets.UTF_8);
+        byte[] suffixBytes = suffix.getBytes(StandardCharsets.UTF_8);
+        // base64: 4 caracteres a cada 3 bytes do arquivo.
+        long b64Len = ((f.length() + 2) / 3) * 4;
+        long totalLen = prefixBytes.length + b64Len + suffixBytes.length;
+        apiPutStream(ctx, token,
                 "/repos/" + OWNER + "/" + REPO + "/contents/" + path,
-                body.toString(), 201);
+                prefixBytes, f, suffixBytes, totalLen);
     }
 
-    private static String base64File(File f) throws Exception {
-        byte[] data;
-        try (FileInputStream in = new FileInputStream(f)) {
-            data = new byte[(int) f.length()];
-            int read = 0;
-            while (read < data.length) {
-                int n = in.read(data, read, data.length - read);
-                if (n < 0) {
-                    break;
-                }
-                read += n;
+    /** PUT da API de conteudo com corpo por streaming (sem JSONObject). */
+    private static void apiPutStream(Context ctx, String token, String path,
+                                     byte[] prefix, File f, byte[] suffix,
+                                     long totalLen) throws Exception {
+        URL url = new URL(API + path);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("PUT");
+        conn.setConnectTimeout(30000);
+        // Upload grande (o C do MOH tem ~95 MB em base64) pode demorar
+        // minutos numa rede movel; o timeout de leitura so conta depois
+        // que o envio termina e a resposta comeca a chegar.
+        conn.setReadTimeout(300000);
+        conn.setRequestProperty("Authorization", "Bearer " + token);
+        conn.setRequestProperty("Accept", "application/vnd.github+json");
+        conn.setRequestProperty("User-Agent", "XboxRecomp-Android-App");
+        conn.setRequestProperty("Content-Type", "application/json");
+        conn.setDoOutput(true);
+        conn.setFixedLengthStreamingMode(totalLen);
+        try (OutputStream out = conn.getOutputStream();
+             FileInputStream in = new FileInputStream(f)) {
+            out.write(prefix);
+            // Bloco multiplo de 3: cada bloco vira base64 independente,
+            // sem padding no meio; so o ultimo bloco pode ter padding.
+            byte[] buf = new byte[57 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                byte[] chunk = (n == buf.length)
+                        ? buf : Arrays.copyOf(buf, n);
+                out.write(Base64.encodeToString(chunk, Base64.NO_WRAP)
+                        .getBytes(StandardCharsets.US_ASCII));
             }
+            out.write(suffix);
+            out.flush();
         }
-        return Base64.encodeToString(data, Base64.NO_WRAP);
+        int status = conn.getResponseCode();
+        String text = readAll(status >= 400
+                ? conn.getErrorStream() : conn.getInputStream());
+        conn.disconnect();
+        // 201 = arquivo criado, 200 = arquivo atualizado (reenvio).
+        if (status != 200 && status != 201) {
+            String msg = text;
+            try {
+                msg = new JSONObject(text).optString("message", text);
+            } catch (Exception ignored) {
+                // mantem o corpo cru
+            }
+            if (msg.length() > 300) {
+                msg = msg.substring(0, 300) + "...";
+            }
+            throw new ApiError(status, msg);
+        }
     }
 
     /** Erro da API com o status HTTP, para mensagens legiveis. */

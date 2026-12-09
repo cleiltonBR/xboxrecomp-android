@@ -411,14 +411,28 @@ public class MainActivity extends ComponentActivity {
             String msg;
             try {
                 String url = GitHubPackaging.pushAndDispatch(
-                        MainActivity.this, cFile, slug);
+                        MainActivity.this, cFile, slug,
+                        p -> runOnUiThread(() -> setText(
+                                tv.getText() + "\n\n" + p)));
                 msg = "Enviado para empacotar!\n\n"
                         + "O C gerado foi para games/" + slug
                         + "/recompiled.c e o workflow foi disparado.\n"
                         + "Acompanhe em:\n" + url;
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                // Throwable, nao Exception: OutOfMemoryError e um Error e
+                // antes matava o app em vez de virar mensagem legivel.
                 Log.e(TAG, "dispatch falhou", e);
-                msg = "ERRO ao enviar para empacotar: " + e.getMessage();
+                if (e instanceof OutOfMemoryError) {
+                    msg = "ERRO ao enviar para empacotar: memoria "
+                            + "insuficiente para enviar um arquivo tao "
+                            + "grande por este caminho. O C gerado continua "
+                            + "salvo no aparelho; tente de novo numa rede "
+                            + "estavel ou partilhe o arquivo.";
+                } else {
+                    String detail = e.getMessage();
+                    msg = "ERRO ao enviar para empacotar: "
+                            + (detail != null ? detail : e.toString());
+                }
             }
             String m = msg;
             runOnUiThread(() -> {
