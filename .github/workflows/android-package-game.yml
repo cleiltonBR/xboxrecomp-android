@@ -117,9 +117,15 @@ jobs:
           OBJ="$RUNNER_TEMP/obj"
           LIB="$RUNNER_TEMP/lib"
           mkdir -p "$OBJ" "$LIB"
-          CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Isrc/src -Isrc/src/kernel -Isrc/src/platform -Isrc/src/audio -Isrc/src/nv2a -Isrc/src/usb -Isrc/src/d3d -Isrc/src/apu -Isrc/src/input -Isrc/src/video"
-          cd "$SRC"
-          FILES=$(find kernel audio nv2a usb platform -name '*.c' | sort)
+          # CORRECAO run #1 (2026-12-09): os caminhos aqui espelham o
+          # full-build3.sh do passo 3 (55/55 validados). A versao anterior
+          # fazia `cd "$SRC"` e compilava "src/$f" — mas com o CWD ja
+          # dentro de <clone>/src, isso virava <clone>/src/src/audio/...
+          # (inexistente) e o clang falhava em audio/dsound_device.c.
+          # Os -I tambem eram relativos ("-Isrc/src") e apontavam para
+          # <clone>/src/src/src. Agora tudo usa $SRC absoluto, sem cd.
+          CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -I$SRC -I$SRC/kernel -I$SRC/platform -I$SRC/audio -I$SRC/nv2a -I$SRC/usb -I$SRC/d3d -I$SRC/apu -I$SRC/input -I$SRC/video"
+          FILES=$(cd "$SRC" && find kernel audio nv2a usb platform -name '*.c' | sort)
           FILES="$FILES
           apu/apu_core.c apu/apu_vp.c apu/apu_dsp.c apu/apu_mmio_hook.c apu/apu_xaudio2.c apu/apu_wav.c apu/apu_aaudio.c
           d3d/d3d8_gl.c
@@ -128,7 +134,7 @@ jobs:
           # shellcheck disable=SC2086
           for f in $FILES; do
             out="$OBJ/$(echo "$f" | tr '/' '_').o"
-            $CC $CFLAGS -c "src/$f" -o "$out"
+            $CC $CFLAGS -c "$SRC/$f" -o "$out"
           done
           ( cd "$OBJ" && \
             $AR rcs "$LIB/libxbox_kernel.a" kernel_*.c.o && \
