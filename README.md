@@ -91,3 +91,15 @@ O que a tela do app mostra ao abrir (`proof.check()`):
   `dlopen("libgame.so")` — não precisa do slug para carregar; o slug
   só aparece no status (lido do `game.json`). Detalhes em
   `PASSO7-7D-2-RESULTADO.md` (fora do repositório).
+- Passo 7d-3: GameService em primeiro plano (modelo do port MOH, sem
+  nada específico do MOH) — `GameService.java` com partial wake lock e
+  notificação persistente (título com o slug do jogo, ação "Parar
+  jogo"), iniciado no INICIAR JOGO e parado na saída; se não puder
+  iniciar, o jogador continua só em foreground (fallback registrado
+  em `player-runtime.log`). Permissões no manifest do jogador:
+  `WAKE_LOCK`, `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_SPECIAL_USE`; serviço `specialUse` com o uso
+  declarado. A surface loss / rotação / background não mata o jogo:
+  o render thread já sobrevive pela surface destacável da 7a e o
+  serviço mantém o processo vivo. Detalhes em
+  `PASSO7-7D-3-RESULTADO.md` (fora do repositório).

@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Background mode (GameService, 7d-3): mantem o jogo iniciado pelo
+         usuario vivo enquanto o app esta em segundo plano.
+         FOREGROUND_SERVICE_SPECIAL_USE e a permissao do tipo specialUse.
+         Sem permissao POST_NOTIFICATIONS: um foreground service pode
+         iniciar sem ela (a notificacao dele e isenta). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application
         android:label="XboxRecomp Player"
         android:theme="@android:style/Theme.Material.Light">
@@ -7,11 +15,26 @@
             android:name=".GameActivity"
             android:label="${gameLabel}"
             android:exported="true"
+            android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Foreground service do background mode. Tipo specialUse: nenhum
+             tipo predefinido cobre um jogo iniciado pelo usuario que precisa
+             continuar rodando em background. Build debug sideload (sem Play
+             Store); o uso e declarado abaixo. O servico so roda enquanto o
+             jogo roda, segura um partial wake lock e para quando o jogo para
+             ou o usuario sai (ou toca "Parar jogo" na notificacao). -->
+        <service
+            android:name=".GameService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user-started Xbox game running while the app is in the background so a long boot/test can finish without keeping the screen on" />
+        </service>
     </application>
 </manifest>

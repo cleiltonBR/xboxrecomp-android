@@ -1,7 +1,9 @@
 package com.example.xboxrecompplayer;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.hardware.input.InputManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -41,9 +43,12 @@ import java.io.File;
  * slug do jogo em assets/game.json (lido aqui e mostrado no status).
  * Sem jogo, o jogador mostra o status e a tela de espera EGL.
  *
- * Servico em primeiro plano (7d) ainda nao existe aqui. Audio
- * end-to-end (7c) existe: o JNI desliga a APU no shutdown, e o status
- * mostra o estado do AAudio (ativo, frames tocados, underruns).
+ * Servico em primeiro plano (7d-3, modelo do MOH): GameService com
+ * partial wake lock + notificacao persistente com acao "Parar jogo";
+ * inicia no INICIAR JOGO e para na saida. Se nao puder iniciar, o
+ * jogador continua so em foreground (fallback registrado no log).
+ * Audio end-to-end (7c) existe: o JNI desliga a APU no shutdown, e o
+ * status mostra o estado do AAudio (ativo, frames tocados, underruns).
  *
  * Diagnosticos (7d-1, patch v2): longjmp guard e CS Leave guard no
  * runtime, emulacao do read -1 no JNI, heartbeat a cada 2 s e maps
@@ -157,6 +162,20 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         nativeConfigureLogging(getFilesDir().getAbsolutePath());
         nativeSetGameDirectory(new File(getFilesDir(), "game").getAbsolutePath());
 
+        // Parada pedida pela acao "Parar jogo" da notificacao, com a
+        // Activity destruida: desligar o jogo sem montar a UI nem o
+        // renderer. (Com a Activity viva em background o mesmo pedido
+        // chega via onNewIntent.) nativeStop sem start e seguro.
+        if (GameService.ACTION_STOP_GAME.equals(
+                getIntent() != null ? getIntent().getAction() : null)) {
+            GameService.appendServiceLog(this,
+                    "Background: stop requested from notification; stopping game");
+            nativeStop();
+            stopBackgroundService();
+            finish();
+            return;
+        }
+
         FrameLayout root = new FrameLayout(this);
         SurfaceView rendererSurface = new SurfaceView(this);
         rendererSurface.getHolder().addCallback(this);
@@ -209,6 +228,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         startButton.setText("INICIAR JOGO");
         startButton.setOnClickListener(v -> {
             nativeRequestGameStart();
+            startBackgroundService();
             Toast.makeText(this, "Inicializacao do jogo solicitada.",
                     Toast.LENGTH_SHORT).show();
         });
@@ -219,6 +239,51 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
         setContentView(root);
         status.post(refreshStatus);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null
+                && GameService.ACTION_STOP_GAME.equals(intent.getAction())) {
+            GameService.appendServiceLog(this,
+                    "Background: stop requested from notification; stopping game");
+            nativeStop();
+            stopBackgroundService();
+            finish();
+        }
+    }
+
+    /** Inicia o GameService em primeiro plano quando o jogo comeca.
+     * Falha aqui nao derruba o jogo: ele continua so em foreground
+     * (mesmo fallback do MOH). O slug vai no Intent para o titulo da
+     * notificacao; sem slug, o servico usa o rotulo padrao. */
+    private void startBackgroundService() {
+        try {
+            Intent svc = new Intent(this, GameService.class);
+            if (gameSlug != null) {
+                svc.putExtra(GameService.EXTRA_GAME_SLUG, gameSlug);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svc);
+            } else {
+                startService(svc);
+            }
+            GameService.appendServiceLog(this,
+                    "Background: game service start requested");
+        } catch (Exception e) {
+            GameService.appendServiceLog(this,
+                    "Background: game service failed to start (" + e
+                    + "); game continues in foreground only");
+        }
+    }
+
+    private void stopBackgroundService() {
+        try {
+            stopService(new Intent(this, GameService.class));
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -272,6 +337,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             inputManager.unregisterInputDeviceListener(deviceListener);
         }
         nativeStop();
+        stopBackgroundService();
         super.onDestroy();
     }
 }
