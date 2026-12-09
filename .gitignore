@@ -8,3 +8,6 @@ __pycache__/
 *.pyc
 # libcapstone.so e gerado no CI a partir do fonte (ver o workflow); nao versionar.
 app/src/main/python/capstone/lib/libcapstone.so
+# debug.keystore e derivado de app/debug.keystore.b64 pelo build.gradle
+# (decodificado na configuracao); nao versionar o binario.
+app/debug.keystore

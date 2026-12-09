@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.Log;
@@ -53,8 +54,10 @@ import java.util.Locale;
  *   2. "Recompilar" -> Python embutido roda xbe_parser -> disasm -> recomp
  *      (recomp_bridge.py) numa thread de fundo; o progresso vem de
  *      progress.json por polling e a tela mostra a etapa + tempo decorrido.
- *   3. Resumo na tela + "Salvar C gerado" (SAF), "Partilhar C gerado"
- *      (FileProvider) e "Enviar para empacotar" (GitHub Actions).
+ *   3. Resumo na tela + "Salvar arquivos gerados" (SAF: grava os 3
+ *      arquivos — recompiled.c, recomp_dispatch.c e recomp_functions.h —
+ *      numa pasta escolhida), "Partilhar C gerado" (FileProvider) e
+ *      "Enviar para empacotar" (GitHub Actions).
  *   4. "Executar prova" roda o proof.check() do passo 5 (mantido intacto).
  *
  * Layout: o texto do resultado vive num ScrollView (peso 1, fillViewport) e
@@ -77,7 +80,7 @@ public class MainActivity extends ComponentActivity {
     private Button settingsBtn;
 
     private ActivityResultLauncher<String> pickXbe;
-    private ActivityResultLauncher<String> saveC;
+    private ActivityResultLauncher<Uri> saveFolder;
 
     private File pickedXbe;
     private String pickedName;
@@ -97,9 +100,9 @@ public class MainActivity extends ComponentActivity {
 
         pickXbe = registerForActivityResult(
                 new ActivityResultContracts.GetContent(), this::onXbePicked);
-        saveC = registerForActivityResult(
-                new ActivityResultContracts.CreateDocument("text/plain"),
-                this::onSaveTargetPicked);
+        saveFolder = registerForActivityResult(
+                new ActivityResultContracts.OpenDocumentTree(),
+                this::onSaveFolderPicked);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -149,7 +152,8 @@ public class MainActivity extends ComponentActivity {
         pickBtn = button(root, "Escolher XBE", v -> pickXbe.launch("*/*"));
         recompileBtn = button(root, "Recompilar", v -> runRecompile());
         recompileBtn.setEnabled(false);
-        saveBtn = button(root, "Salvar C gerado", v -> saveGenerated());
+        saveBtn = button(root, "Salvar arquivos gerados",
+                v -> saveGenerated());
         saveBtn.setEnabled(false);
         shareBtn = button(root, "Partilhar C gerado", v -> shareGenerated());
         shareBtn.setEnabled(false);
@@ -307,7 +311,8 @@ public class MainActivity extends ComponentActivity {
                     + "C gerado: " + lastCFile.getName() + " ("
                     + r.optLong("c_size", 0) / 1024 + " KB)\n"
                     + "SHA-256: " + r.optString("c_sha256", "?") + "\n\n"
-                    + "Salve ou partilhe o C gerado, ou envie para "
+                    + "Salve os 3 arquivos gerados (C + dispatch + "
+                    + "header), partilhe o C, ou envie para "
                     + "empacotar o APK nas Actions.");
             writeLogFile("recompile " + slug + ":\n" + json);
         } catch (Exception e) {
@@ -343,29 +348,66 @@ public class MainActivity extends ComponentActivity {
 
     // ---------- salvar / partilhar ----------
 
+    // Salva os 3 arquivos gerados (C + dispatch + header) numa pasta
+    // escolhida pelo usuario. Antes so o recompiled.c era salvo e os
+    // outros dois ficavam so no armazenamento interno do app — ao
+    // desinstalar, perdiam-se e era preciso recompilar tudo de novo.
     private void saveGenerated() {
         if (lastCFile == null) {
             return;
         }
-        saveC.launch(lastSlug + "_recompiled.c");
+        saveFolder.launch(null);
     }
 
-    private void onSaveTargetPicked(Uri uri) {
-        if (uri == null || lastCFile == null) {
+    private void onSaveFolderPicked(Uri treeUri) {
+        if (treeUri == null || lastCFile == null) {
             return;
         }
-        try {
-            OutputStream out = getContentResolver().openOutputStream(uri);
-            if (out == null) {
-                throw new IOException(
-                        "nao consegui abrir o destino escolhido");
+        File dir = lastCFile.getParentFile();
+        String[] names = new String[]{"recompiled.c",
+                "recomp_dispatch.c", "recomp_functions.h"};
+        StringBuilder saved = new StringBuilder();
+        StringBuilder missing = new StringBuilder();
+        for (String name : names) {
+            File f = new File(dir, name);
+            if (!f.isFile()) {
+                if (missing.length() > 0) {
+                    missing.append(", ");
+                }
+                missing.append(name);
+                continue;
             }
-            copyStream(new FileInputStream(lastCFile), out);
-            setText(tv.getText() + "\n\nC gerado salvo.");
-        } catch (Exception e) {
-            Log.e(TAG, "falha ao salvar o C", e);
-            setText(tv.getText() + "\n\nERRO ao salvar: " + e);
+            try {
+                Uri docUri = DocumentsContract.createDocument(
+                        getContentResolver(), treeUri, "text/plain", name);
+                if (docUri == null) {
+                    throw new IOException(
+                            "nao consegui criar " + name + " na pasta");
+                }
+                OutputStream out =
+                        getContentResolver().openOutputStream(docUri);
+                if (out == null) {
+                    throw new IOException(
+                            "nao consegui abrir o destino de " + name);
+                }
+                copyStream(new FileInputStream(f), out);
+                if (saved.length() > 0) {
+                    saved.append(", ");
+                }
+                saved.append(name);
+            } catch (Exception e) {
+                Log.e(TAG, "falha ao salvar " + name, e);
+                if (missing.length() > 0) {
+                    missing.append(", ");
+                }
+                missing.append(name + " (erro: " + e.getMessage() + ")");
+            }
         }
+        String msg = "\n\nArquivos salvos: " + saved;
+        if (missing.length() > 0) {
+            msg += "\nNao salvos: " + missing;
+        }
+        setText(tv.getText() + msg);
     }
 
     private void shareGenerated() {

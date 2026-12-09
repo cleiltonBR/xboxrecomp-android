@@ -3,6 +3,26 @@ plugins {
     id 'com.chaquo.python'
 }
 
+// Assinatura fixa de DEBUG (passo 6 fix): a debug keystore gerada em cada
+// runner efemer do CI era diferente a cada build, entao o Android recusava
+// instalar o APK por cima e o usuario precisava desinstalar — perdendo o C
+// gerado que vive no armazenamento interno do app. A keystore dedicada
+// vive em app/debug.keystore.b64 (base64; senhas padrao de debug
+// "android"/"android" — NAO e chave de release) e e decodificada aqui, na
+// configuracao, antes do signingConfigs usa-la. O binario nao e commitado
+// direto porque o push pelo conector so aceita arquivos UTF-8.
+// ATENCAO: a primeira build com esta keystore tem assinatura DIFERENTE da
+// instalada hoje no aparelho — essa vez ainda exige desinstalar. A partir
+// dai, as atualizacoes instalam por cima.
+def debugKeystore = file("debug.keystore")
+if (!debugKeystore.exists()) {
+    def b64 = file("debug.keystore.b64")
+    if (b64.exists()) {
+        debugKeystore.bytes = java.util.Base64.decoder.decode(
+                b64.text.replaceAll("\\s", ""))
+    }
+}
+
 android {
     namespace 'com.example.xboxrecompproof'
     compileSdk 35
@@ -18,7 +38,19 @@ android {
         }
     }
 
+    signingConfigs {
+        debug {
+            storeFile file("debug.keystore")
+            storePassword "android"
+            keyAlias "xboxrecomp-debug"
+            keyPassword "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
         release {
             minifyEnabled false
         }
