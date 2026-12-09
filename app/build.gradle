@@ -36,6 +36,17 @@ chaquopy {
     }
 }
 
+// Fix run #5 (passo 6): checkDebugDuplicateClasses falhava com 20 classes
+// duplicadas entre kotlin-stdlib-1.8.22 e kotlin-stdlib-jdk7/jdk8-1.6.21
+// (alguma dependencia transitiva ainda puxa os modulos antigos 1.6.21).
+// Desde o Kotlin 1.8 as classes de jdk7/jdk8 foram fundidas no
+// kotlin-stdlib principal, entao excluir os modulos antigos e seguro —
+// o app nao tem codigo Kotlin proprio, so Java + Chaquopy.
+configurations.all {
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
+    exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk8'
+}
+
 dependencies {
     // FileProvider (partilha do C gerado) e EncryptedSharedPreferences
     // (token do GitHub guardado com criptografia).
