@@ -36,9 +36,10 @@ import java.io.File;
  * xinput_device.c, via dlsym em libgame.so.
  *
  * O diretorio do jogo e filesDir/game (com default.xbe dentro) -- o
- * mesmo contrato do port MOH. Como os arquivos do jogo chegam la
- * (empacotados no APK ou importados) e decisao da 7d; sem jogo, o
- * jogador mostra o status e a tela de espera EGL.
+ * mesmo contrato do port MOH. A libgame.so chega no APK em
+ * jniLibs/arm64-v8a (copiada pelo workflow de empacotamento, 7d-2) e o
+ * slug do jogo em assets/game.json (lido aqui e mostrado no status).
+ * Sem jogo, o jogador mostra o status e a tela de espera EGL.
  *
  * Servico em primeiro plano (7d) ainda nao existe aqui. Audio
  * end-to-end (7c) existe: o JNI desliga a APU no shutdown, e o status
@@ -47,6 +48,11 @@ import java.io.File;
  * Diagnosticos (7d-1, patch v2): longjmp guard e CS Leave guard no
  * runtime, emulacao do read -1 no JNI, heartbeat a cada 2 s e maps
  * summary no boot, utilitario GOT-hook sem chamadores.
+ *
+ * Empacotamento (7d-2): o workflow copia a libgame.so do slug para
+ * jniLibs/arm64-v8a e escreve assets/game.json (slug, applicationId,
+ * build); o jogador le o slug dai e o mostra no status. O carregamento
+ * em si nao precisa do slug: o JNI faz dlopen("libgame.so").
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
@@ -63,6 +69,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             int lx, int ly, int rx, int ry);
 
     private TextView status;
+    private String gameSlug; // slug do jogo em assets/game.json (7d-2); null no build local
     private TouchControls touchControls;
     private final PadState touchState = new PadState();
     private final PadState padState = new PadState();
@@ -92,12 +99,30 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         @Override
         public void run() {
             try {
-                status.setText(nativeStatus());
+                String s = nativeStatus();
+                status.setText(gameSlug != null ? "Jogo: " + gameSlug + "\n" + s : s);
             } catch (Exception ignored) {
             }
             status.postDelayed(this, 1000);
         }
     };
+
+    /** Le o slug do jogo de assets/game.json (escrito pelo workflow de
+     * empacotamento, 7d-2). Null no build local sem empacotamento: sem
+     * game.json, sem slug — o jogador continua funcionando. */
+    private String readGameSlug() {
+        try (java.io.InputStream in = getAssets().open("game.json")) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            org.json.JSONObject json = new org.json.JSONObject(out.toString("UTF-8"));
+            String slug = json.optString("slug", null);
+            return (slug == null || slug.isEmpty()) ? null : slug;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
 
     /** Merge toque + gamepad e envia o resultado ao runtime. */
     private void forwardMergedPad() {
@@ -128,6 +153,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         System.loadLibrary("player");
+        gameSlug = readGameSlug();
         nativeConfigureLogging(getFilesDir().getAbsolutePath());
         nativeSetGameDirectory(new File(getFilesDir(), "game").getAbsolutePath());
 
@@ -165,7 +191,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         status = new TextView(this);
-        status.setText("XboxRecomp Player\n\nNenhum jogo instalado.");
+        status.setText(gameSlug != null
+                ? "XboxRecomp Player\n\nJogo: " + gameSlug
+                : "XboxRecomp Player\n\nNenhum jogo instalado.");
         status.setTextSize(14f);
         status.setGravity(Gravity.CENTER);
         status.setPadding(24, 16, 24, 16);

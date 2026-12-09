@@ -2,12 +2,38 @@ plugins {
     id 'com.android.application'
 }
 
+// Assinatura fixa de DEBUG (7d-2): a MESMA keystore do tool app
+// (app/debug.keystore.b64), para o APK do jogo instalar por cima a cada
+// build sem desinstalar e perder os arquivos do jogo. Decodificada aqui,
+// na configuracao, antes do signingConfigs usa-la. Senhas padrao de debug
+// "android"/"android" — NAO e chave de release. O binario decodificado
+// (player/debug.keystore) nao e versionado (ver .gitignore).
+def debugKeystore = file("debug.keystore")
+if (!debugKeystore.exists()) {
+    def b64 = file("../app/debug.keystore.b64")
+    if (b64.exists()) {
+        debugKeystore.bytes = java.util.Base64.decoder.decode(
+                b64.text.replaceAll("\\s", ""))
+    }
+}
+
+// Identidade do jogo (7d-2, generica): o workflow de empacotamento passa
+// -PgameApplicationId=com.example.xboxrecompplayer.<slug-sanitizado> e
+// -PgameLabel=<slug>, um APK por jogo — varios jogos coexistem instalados.
+// Sem as propriedades (build local), valem os defaults abaixo.
+def gameApplicationIdProp = project.findProperty('gameApplicationId') as String
+def gameLabelProp = project.findProperty('gameLabel') as String
+
 android {
     namespace 'com.example.xboxrecompplayer'
     compileSdk 35
 
+    // Mesmo NDK do runtime e do port MOH: sem ele o AGP escolheria o NDK
+    // sozinho e o CMake do jogador poderia pegar outra versao.
+    ndkVersion "27.2.12479018"
+
     defaultConfig {
-        applicationId 'com.example.xboxrecompplayer'
+        applicationId gameApplicationIdProp ?: 'com.example.xboxrecompplayer'
         // API 26: alvo do runtime (AAudio, NDK 27.2.12479018).
         minSdk 26
         targetSdk 35
@@ -21,6 +47,8 @@ android {
                 cppFlags '-std=c++17'
             }
         }
+        // Rotulo do launcher: o slug do jogo (ou o default no build local).
+        manifestPlaceholders = [gameLabel: gameLabelProp ?: 'XboxRecomp Player']
     }
 
     externalNativeBuild {
@@ -30,12 +58,18 @@ android {
         }
     }
 
+    signingConfigs {
+        debug {
+            storeFile file("debug.keystore")
+            storePassword "android"
+            keyAlias "xboxrecomp-debug"
+            keyPassword "android"
+        }
+    }
+
     buildTypes {
         debug {
-            // Assinatura de debug padrao nesta fase. A 7d (APK do jogo)
-            // deve fixar a keystore de debug como o tool app (ver
-            // app/build.gradle), para o APK instalar por cima a cada
-            // build sem desinstalar e perder os arquivos do jogo.
+            signingConfig signingConfigs.debug
         }
         release {
             minifyEnabled false

@@ -5,6 +5,7 @@
         android:theme="@android:style/Theme.Material.Light">
         <activity
             android:name=".GameActivity"
+            android:label="${gameLabel}"
             android:exported="true"
             android:screenOrientation="sensorLandscape">
             <intent-filter>

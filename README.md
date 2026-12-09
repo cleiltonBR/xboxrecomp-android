@@ -39,9 +39,10 @@ O que a tela do app mostra ao abrir (`proof.check()`):
 - Empacotamento: `packaging-workflow/android-package-game.yml` (ainda não
   no repositório — arquivo de workflow, criado via navegador) compila o
   runtime com o NDK, linka o C gerado em `libgame.so` e publica o
-  artefato `game-<slug>-native`. O APK do jogo depende do app jogador
-  (passo 7) e ainda não é montado. Os patches Android do runtime
-  (passos 1–3) estão em `runtime-patches/android-0.19.0.patch`.
+  artefato `game-<slug>-native`; desde a 7d-2 ele também monta o APK do
+  jogo (`:player:assembleDebug`, artefato `game-<slug>-apk`). Os patches
+  Android do runtime (passos 1–3) estão em
+  `runtime-patches/android-0.19.0.patch`.
 - Passo 7a: jogador genérico em `player/` (`GameActivity` + EGL + JNI
   que carrega a `libgame.so` por `dlopen`/`dlsym` e roda o bootstrap do
   runtime na ordem do `main.c` do desktop). O jogador não conhece o
@@ -75,3 +76,18 @@ O que a tela do app mostra ao abrir (`proof.check()`):
   aplica ao 0.19.0), `RECOMP_XMM_BIN`/`RECOMP_REGS_CACHE`/
   `RECOMP_FLUSH_AHEAD`. Detalhes em `PASSO7-7D-1-RESULTADO.md`
   (fora do repositório).
+- Passo 7d-2: APK do jogo — o workflow de empacotamento
+  (`packaging-workflow/android-package-game.yml`, atualizado via
+  navegador) agora também monta `:player:assembleDebug`: copia a
+  `libgame.so` do slug para `player/src/main/jniLibs/arm64-v8a/` e
+  escreve `player/src/main/assets/game.json` (slug, applicationId,
+  build), com `applicationId` por jogo
+  (`com.example.xboxrecompplayer.<slug-sanitizado>`, via
+  `-PgameApplicationId`) e rótulo do launcher com o slug
+  (`-PgameLabel`), assinado com a mesma keystore de debug fixa do tool
+  app (`app/debug.keystore.b64`). O artefato nativo
+  `game-<slug>-native` continua existindo; o APK sai como artefato
+  `game-<slug>-apk`. O jogador carrega o jogo por
+  `dlopen("libgame.so")` — não precisa do slug para carregar; o slug
+  só aparece no status (lido do `game.json`). Detalhes em
+  `PASSO7-7D-2-RESULTADO.md` (fora do repositório).
