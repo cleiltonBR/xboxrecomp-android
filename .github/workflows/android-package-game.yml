@@ -171,7 +171,20 @@ jobs:
             -c "$GAME/recomp_dispatch.c" -o "$OUT/dispatch.o"
           $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" \
             -c "$OUT/recomp_manual_stub.c" -o "$OUT/manual.o"
-          $CC -shared "$OUT/recompiled.o" "$OUT/dispatch.o" "$OUT/manual.o" \
+          # Stubs de alvos nao resolvidos (fix run #2): a ponte gera
+          # recomp_stubs_unresolved.c quando o jogo tem saltos p/ o
+          # meio de funcoes (MOH: 242 alvos). Uploads antigos nao o
+          # tem - por isso o `if`, sem ele o link falha por falta dos
+          # simbolos sub_... (o .c ja traz as declaracoes no bloco de
+          # forward declarations, entao nada mais muda aqui).
+          STUBS_OBJ=""
+          if [ -f "$GAME/recomp_stubs_unresolved.c" ]; then
+            $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" -I"$GAME" \
+              -c "$GAME/recomp_stubs_unresolved.c" -o "$OUT/stubs.o"
+            STUBS_OBJ="$OUT/stubs.o"
+          fi
+          # shellcheck disable=SC2086
+          $CC -shared "$OUT/recompiled.o" "$OUT/dispatch.o" "$OUT/manual.o" $STUBS_OBJ \
             -o "$OUT/libgame.so" \
             -Wl,--whole-archive "$RUNNER_TEMP/lib/libxbox_kernel.a" \
             "$RUNNER_TEMP/lib/libxbox_nv2a.a" \
