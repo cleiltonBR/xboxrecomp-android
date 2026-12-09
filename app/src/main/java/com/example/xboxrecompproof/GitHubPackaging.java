@@ -109,16 +109,19 @@ public class GitHubPackaging {
             throw new Exception("Token do GitHub nao configurado. "
                     + "Use \"Configurar GitHub\" primeiro.");
         }
-        // O link precisa dos 3 arquivos: o C, a tabela de dispatch
-        // (recomp_lookup) e o header com as declaracoes. Todos vivem no
-        // mesmo diretorio do C gerado.
+        // O link precisa dos 4 arquivos: o C, a tabela de dispatch
+        // (recomp_lookup), o header com as declaracoes e os stubs de
+        // alvos nao resolvidos (recomp_stubs_unresolved.c, gerado pela
+        // ponte quando o jogo tem saltos p/ o meio de funcoes - sem ele
+        // o link falha com 281 erros de declaracao implicita no MOH).
+        // Todos vivem no mesmo diretorio do C gerado.
         //
         // O C vai compactado com gzip: o .c cru do MOH tem ~71 MB, e o
         // base64 dele (~95 MB) e rejeitado pela Contents API com 422
         // "file is too large to be processed". C gerado e texto muito
         // repetitivo e comprime para poucos MB — o .gz em base64 cabe
         // no limite da API. O workflow descompacta antes do build.
-        int total = 3;
+        int total = 4;
         int done = 0;
         note(progress, "A compactar recompiled.c ("
                 + (cFile.length() / 1024) + " KB) para enviar...");
@@ -137,7 +140,7 @@ public class GitHubPackaging {
                 + ").");
         File dir = cFile.getParentFile();
         for (String extra : new String[]{"recomp_dispatch.c",
-                "recomp_functions.h"}) {
+                "recomp_functions.h", "recomp_stubs_unresolved.c"}) {
             File f = new File(dir, extra);
             if (f.isFile()) {
                 note(progress, "A enviar " + extra + " ("

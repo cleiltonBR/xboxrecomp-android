@@ -418,7 +418,8 @@ public class MainActivity extends ComponentActivity {
         }
         File dir = lastCFile.getParentFile();
         String[] names = new String[]{"recompiled.c",
-                "recomp_dispatch.c", "recomp_functions.h"};
+                "recomp_dispatch.c", "recomp_functions.h",
+                "recomp_stubs_unresolved.c"};
         StringBuilder saved = new StringBuilder();
         StringBuilder missing = new StringBuilder();
         for (String name : names) {
