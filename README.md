@@ -42,3 +42,12 @@ O que a tela do app mostra ao abrir (`proof.check()`):
   artefato `game-<slug>-native`. O APK do jogo depende do app jogador
   (passo 7) e ainda não é montado. Os patches Android do runtime
   (passos 1–3) estão em `runtime-patches/android-0.19.0.patch`.
+- Passo 7a: jogador genérico em `player/` (`GameActivity` + EGL + JNI
+  que carrega a `libgame.so` por `dlopen`/`dlsym` e roda o bootstrap do
+  runtime na ordem do `main.c` do desktop). O jogador não conhece o
+  jogo: sem Title ID, sem paths, sem hooks. Ainda sem entrada (7b),
+  sem áudio end-to-end (7c) e sem APK do jogo (7d). O workflow
+  `android-proof.yml` atual só compila `:app` — o `:player` só entra
+  no CI quando o workflow for estendido (7d). Detalhes e inventário
+  de reaproveitamento do port MOH em `PASSO7-7A-RESULTADO.md`
+  (fora do repositório, no workspace).

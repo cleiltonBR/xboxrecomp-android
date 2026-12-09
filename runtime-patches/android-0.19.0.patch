@@ -1146,3 +1146,70 @@ index 0000000..d0e96dd
 +{
 +    return guest_main ? guest_main() : -1;
 +}
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 2c61727..e4c886f 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -2372,12 +2372,44 @@ static void bridge_KeDelayExecutionThread(void)
+  * carried on into whatever the bug check was there to prevent, so the real
+  * failure surfaced later somewhere unrelated. Report the code and stop
+  * pretending the call succeeded.
++ *
++ * Android (portado do port MOH, round 49): halt instead of returning. On a
++ * real Xbox KeBugCheck never returns (BSOD); the old bridge printed and
++ * returned 0, and the MOH log proves what that costs: after a longjmp
++ * refusal the game called KeBugCheck(0), the bridge returned 0, luaD_throw
++ * fell through its int3 padding and returned normally, and ~3600 icalls
++ * later the render thread's host stack overflowed (SIGSEGV). Gated on
++ * RECOMP_KEBUGCHECK_HALT (default 1; =0 restores print-and-return). The
++ * calling thread is parked with Sleep(INFINITE), so the process stays
++ * alive to share the log. Windows behavior is untouched (xbox_KeBugCheck
++ * there already exits the process).
++ * Diferenca para o MOH: sem moh_bridge_logf (o sink de log do app MOH);
++ * o jogador redireciona o stderr do processo para o arquivo de log, entao
++ * o fprintf acima ja chega ao log compartilhado.
+  */
++#ifdef __ANDROID__
++static void xboxrecomp_kebugcheck_halt(void)
++{
++    for (;;) Sleep(0xFFFFFFFFu); /* INFINITE */
++}
++#endif
++
+ static void bridge_KeBugCheck(void)
+ {
+     fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
+             STACK_ARG(0));
+     fflush(stderr);
++#ifdef __ANDROID__
++    {
++        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
++        if (!e || strcmp(e, "0") != 0) {
++            fprintf(stderr, "  [KERNEL] KeBugCheck halt: parking guest thread "
++                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
++            fflush(stderr);
++            xboxrecomp_kebugcheck_halt();
++        }
++    }
++#endif
+     g_eax = 0;
+ }
+ 
+@@ -2388,6 +2420,17 @@ static void bridge_KeBugCheckEx(void)
+             STACK_ARG(0), STACK_ARG(1), STACK_ARG(2),
+             STACK_ARG(3), STACK_ARG(4));
+     fflush(stderr);
++#ifdef __ANDROID__
++    {
++        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
++        if (!e || strcmp(e, "0") != 0) {
++            fprintf(stderr, "  [KERNEL] KeBugCheckEx halt: parking guest thread "
++                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
++            fflush(stderr);
++            xboxrecomp_kebugcheck_halt();
++        }
++    }
++#endif
+     g_eax = 0;
+ }
+ 

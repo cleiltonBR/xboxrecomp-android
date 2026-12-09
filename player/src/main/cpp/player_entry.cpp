@@ -1,0 +1,858 @@
+// player_entry.cpp -- JNI do jogador generico XboxRecomp (passo 7a).
+//
+// Carrega a libgame.so do jogo (runtime 0.19.0 + C gerado, linkados pelo
+// workflow de empacotamento) com dlopen/dlsym e roda o bootstrap do
+// runtime na ordem do main.c do desktop. NADA aqui e especifico de um
+// jogo: sem Title ID, sem paths de jogo, sem hooks de enderecos.
+//
+// Decisao de arquitetura (ver PASSO7-7A-RESULTADO.md, secao 3): o JNI
+// NAO linka com o runtime em tempo de compilacao. Todos os simbolos do
+// runtime sao resolvidos em tempo de execucao por dlsym, porque a
+// libgame.so ja os exporta como simbolos dinamicos (provado: nm -D no
+// .so do passo 3 + o proprio workflow de empacotamento verifica
+// `llvm-nm -D libgame.so | grep recomp_lookup|recomp_dispatch_init`).
+// O mesmo jogador serve a qualquer jogo: so a libgame.so muda.
+//
+// O que o jogador NAO faz (fases seguintes): entrada de toque/gamepad
+// (7b), audio end-to-end alem do bootstrap da APU (7c), APK do jogo
+// (7d), polling/download no tool app (7e). Sem SDL2, sem Vulkan.
+//
+// Adaptado do native_entry.cpp do port MOH (branch android-port-playable,
+// head bc64336): mesma ordem de bootstrap, mesmo padrao de surface
+// destacavel, mesmo parse do cabecalho XBE, mesma ligacao da APU e
+// mesmo handler de falta MMIO. O que ficou de fora de proposito:
+// diagnosticos do MOH (heartbeat, PC sampler, heap audit), ganchos
+// GOT/PLT de funcoes do jogo (enderecos do MOH), reparos de boot
+// especificos (string-table Lua, 26E380, 26DDE0, 57D0, 1D0EA0) e o
+// warm-up D3D via COM (o jogo cria o proprio device pelo thunk; o
+// jogador so precisa do EGL + d3d8_android_set_egl_surface).
+// O handler MMIO nao inclui a emulacao do read -1 (round 34 do MOH):
+// ela precisa de mmio_decode_a64.h, que so existe com o fonte do
+// runtime (workflow 7d) -- diferido para o patch v2 (ver relatorio).
+
+#include <jni.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+#include <sys/stat.h>
+
+// ---------------------------------------------------------------------------
+// Log
+// ---------------------------------------------------------------------------
+// O jogador escreve em <filesDir>/player-runtime.log e redireciona o
+// stderr do processo para o mesmo arquivo: os fprintf do runtime (que
+// vao para stderr) chegam ao log que o usuario partilha, sem depender
+// de um simbolo de log no runtime.
+
+static char g_log_path[1024] = {0};
+
+static void appendPlayerLog(const char* message) {
+    if (!g_log_path[0] || !message) return;
+    int fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    (void)write(fd, message, strlen(message));
+    (void)write(fd, "\n", 1);
+    close(fd);
+}
+
+static std::chrono::steady_clock::time_point g_boot_start =
+    std::chrono::steady_clock::now();
+
+static long long bootElapsedMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - g_boot_start).count();
+}
+
+static void logStep(const char* mark, const char* step) {
+    char line[256];
+    const long long ms = bootElapsedMs();
+    snprintf(line, sizeof(line), "[+%lld.%03llds] %s %s",
+             ms / 1000, ms % 1000, mark, step);
+    appendPlayerLog(line);
+}
+
+// ---------------------------------------------------------------------------
+// Estado
+// ---------------------------------------------------------------------------
+static std::atomic<bool> g_running{false};
+static std::thread g_thread;
+static std::atomic<int> g_stage{0};
+static std::atomic<int> g_error{0};
+static std::atomic<unsigned long long> g_frames{0};
+static std::atomic<bool> g_start_requested{false};
+static std::mutex g_game_dir_mutex;
+static std::mutex g_surface_mutex;
+static ANativeWindow* g_pending_window = nullptr;  // guarded by g_surface_mutex
+static bool g_detach_requested = false;            // guarded by g_surface_mutex
+static std::string g_game_dir;
+static uint32_t g_xbe_entry = 0;
+static uint32_t g_xbe_kernel_thunk = 0;
+static std::string g_xbe_validation = "XBE not inspected";
+static std::vector<uint8_t> g_xbe_image;
+static std::atomic<int> g_runtime_stage{0};
+static std::string g_runtime_status = "waiting for a valid XBE";
+static bool g_memory_started = false;
+static bool g_kernel_started = false;
+static bool g_libgame_loaded = false;
+// Surface EGL corrente, para entregar ao runtime logo apos o dlopen
+// (a entrega em attachSurface so funciona quando set_egl_surface ja
+// foi resolvido; no primeiro boot a libgame ainda nao foi carregada).
+static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
+static EGLSurface g_egl_surface = EGL_NO_SURFACE;
+static int g_egl_width = 0;
+static int g_egl_height = 0;
+
+// Snapshots sem lock para nativeStatus() (o render thread segura
+// g_game_dir_mutex durante entry(), como no MOH).
+static uint32_t g_xbe_entry_cached = 0;
+static uint32_t g_xbe_thunk_cached = 0;
+static size_t g_xbe_bytes_cached = 0;
+static char g_xbe_validation_cached[64] = "XBE not inspected";
+
+// ---------------------------------------------------------------------------
+// Runtime: simbolos resolvidos por dlsym em libgame.so
+// ---------------------------------------------------------------------------
+// Tipos minimos, sem os headers do runtime: o jogador compila sem o
+// fonte do runtime (que so existe no workflow de empacotamento / 7d).
+// Cada ponteiro e checado no carregamento; um simbolo ausente aborta
+// o boot com status legivel, nunca com crash.
+
+typedef int (*memory_layout_init_fn)(const void* xbe_data, size_t xbe_size);
+typedef void (*void_fn)(void);
+typedef void* (*memory_base_fn)(void);
+typedef long (*memory_offset_fn)(void);  // ptrdiff_t
+typedef size_t (*mapped_size_fn)(void);
+typedef void* (*apu_init_fn)(uint8_t* ram_ptr);
+typedef void (*ohci_init_fn)(void);
+typedef void (*input_init_fn)(void);
+typedef void (*kernel_init_fn)(void);
+typedef void (*path_init_fn)(const char* game_dir, const char* save_dir);
+typedef void (*thunk_address_fn)(uint32_t* xbox_va, uint32_t* count);
+typedef void (*kernel_bridge_init_fn)(void);
+typedef void (*entry_fn)(void);
+typedef entry_fn (*recomp_lookup_fn)(uint32_t xbox_va);
+typedef int (*dispatch_init_fn)(void);
+typedef int (*posix_mmio_fault_fn)(void* ucontext, uintptr_t fault_addr);
+typedef void (*set_egl_surface_fn)(void* display, void* surface,
+                                   int width, int height);
+
+struct RuntimeApi {
+    memory_layout_init_fn memory_layout_init = nullptr;
+    void_fn memory_layout_shutdown = nullptr;
+    memory_base_fn get_memory_base = nullptr;
+    memory_offset_fn get_memory_offset = nullptr;
+    mapped_size_fn get_mapped_size = nullptr;
+    apu_init_fn apu_init_standalone = nullptr;
+    void** apu_state_ptr = nullptr;  // &g_apu_state em libgame.so
+    ohci_init_fn ohci_init = nullptr;
+    input_init_fn input_init = nullptr;
+    kernel_init_fn kernel_init = nullptr;
+    void_fn kernel_shutdown = nullptr;
+    path_init_fn path_init = nullptr;
+    thunk_address_fn get_thunk_address = nullptr;
+    kernel_bridge_init_fn kernel_bridge_init = nullptr;
+    recomp_lookup_fn recomp_lookup = nullptr;
+    dispatch_init_fn dispatch_init = nullptr;
+    posix_mmio_fault_fn posix_mmio_fault = nullptr;
+    set_egl_surface_fn set_egl_surface = nullptr;
+};
+
+static void* g_libgame_handle = nullptr;
+static RuntimeApi g_rt;
+
+static bool resolve_runtime(void) {
+    if (g_libgame_loaded) return true;
+    dlerror();
+    g_libgame_handle = dlopen("libgame.so", RTLD_NOW | RTLD_LOCAL);
+    if (!g_libgame_handle) {
+        const char* err = dlerror();
+        char line[512];
+        snprintf(line, sizeof(line),
+                 "Runtime: dlopen(libgame.so) failed: %s",
+                 err ? err : "(no error)");
+        appendPlayerLog(line);
+        g_runtime_status = "libgame.so not found (no game installed)";
+        return false;
+    }
+    // Resolve e checa cada simbolo; o primeiro ausente aborta o boot.
+    // dlsym de g_apu_state (dado, nao funcao) devolve o endereco do
+    // ponteiro global, para o jogador atribuir o estado da APU -- o
+    // mcpx_apu_init_standalone so preenche o estado interno, nao o
+    // global lido pelo hook MMIO (ver relatorio 7a, secao 2).
+#define RESOLVE(field, name)                                              \
+    do {                                                                  \
+        dlerror();                                                        \
+        g_rt.field = reinterpret_cast<decltype(g_rt.field)>(              \
+            dlsym(g_libgame_handle, name));                               \
+        if (!g_rt.field) {                                                \
+            char line[256];                                               \
+            snprintf(line, sizeof(line),                                  \
+                     "Runtime: dlsym(%s) failed in libgame.so", name);    \
+            appendPlayerLog(line);                                        \
+            g_runtime_status = "libgame.so is missing a runtime symbol"; \
+            return false;                                                 \
+        }                                                                 \
+    } while (0)
+    RESOLVE(memory_layout_init, "xbox_MemoryLayoutInit");
+    RESOLVE(memory_layout_shutdown, "xbox_MemoryLayoutShutdown");
+    RESOLVE(get_memory_base, "xbox_GetMemoryBase");
+    RESOLVE(get_memory_offset, "xbox_GetMemoryOffset");
+    RESOLVE(get_mapped_size, "xbox_GetMappedSize");
+    RESOLVE(apu_init_standalone, "mcpx_apu_init_standalone");
+    RESOLVE(ohci_init, "xbox_OhciInit");
+    RESOLVE(input_init, "xbox_InputInit");
+    RESOLVE(kernel_init, "xbox_kernel_init");
+    RESOLVE(kernel_shutdown, "xbox_kernel_shutdown");
+    RESOLVE(path_init, "xbox_path_init");
+    RESOLVE(get_thunk_address, "xbox_kernel_get_thunk_address");
+    RESOLVE(kernel_bridge_init, "xbox_kernel_bridge_init");
+    RESOLVE(recomp_lookup, "recomp_lookup");
+    RESOLVE(dispatch_init, "recomp_dispatch_init");
+    RESOLVE(posix_mmio_fault, "xbox_PosixMmioFault");
+    RESOLVE(set_egl_surface, "d3d8_android_set_egl_surface");
+#undef RESOLVE
+    dlerror();
+    g_rt.apu_state_ptr = reinterpret_cast<void**>(
+        dlsym(g_libgame_handle, "g_apu_state"));
+    if (!g_rt.apu_state_ptr) {
+        appendPlayerLog(
+            "Runtime: dlsym(g_apu_state) failed in libgame.so");
+        g_runtime_status = "libgame.so is missing g_apu_state";
+        return false;
+    }
+    g_libgame_loaded = true;
+    appendPlayerLog("Runtime: libgame.so loaded, all entry points resolved");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Handler de falta MMIO (POSIX) -- metade Android do VEH do desktop
+// ---------------------------------------------------------------------------
+// O runtime arma traps PROT_NONE nas janelas da APU/AC97/OHCI: sem este
+// handler, o primeiro acesso do jogo a um registrador do dispositivo
+// morre com SIGSEGV. Uma falta que xbox_PosixMmioFault declina (acesso
+// realmente invalido) cai no handler fatal, que so registra e re-levanta
+// o sinal com o handler padrao. So em AArch64: nas outras arquiteturas
+// xbox_PosixMmioFault devolve 0 sempre (sem decodificador).
+
+#if defined(__aarch64__)
+static void fatalSignalHandler(int sig, siginfo_t* info, void* /*ctx*/) {
+    char line[256];
+    snprintf(line, sizeof(line),
+             "FATAL NATIVE SIGNAL %d at %p (si_code=%d); "
+             "not a trapped-MMIO fault",
+             sig, info ? info->si_addr : nullptr,
+             info ? info->si_code : 0);
+    appendPlayerLog(line);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void mmioFaultHandler(int sig, siginfo_t* info, void* rawContext) {
+    if (info && g_rt.posix_mmio_fault &&
+        g_rt.posix_mmio_fault(rawContext, (uintptr_t)info->si_addr))
+        return;
+    fatalSignalHandler(sig, info, rawContext);
+}
+
+static void installMmioFaultHandler() {
+    struct sigaction action{};
+    action.sa_sigaction = mmioFaultHandler;
+    sigfillset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, nullptr);
+    sigaction(SIGBUS, &action, nullptr);
+    appendPlayerLog(
+        "Runtime: POSIX MMIO fault handler installed "
+        "(APU/AC97/OHCI via xbox_PosixMmioFault)");
+}
+#else
+static void installMmioFaultHandler() {
+    appendPlayerLog(
+        "Runtime: MMIO fault handler skipped (not AArch64)");
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// XBE: leitura e decodificacao do entry point / kernel thunk
+// ---------------------------------------------------------------------------
+// Generico (formato XBE): entry e thunk vao XORados no cabecalho.
+// Portado de inspectXbeLocked() do MOH, sem nada especifico do jogo.
+
+static uint32_t readLe32(const std::vector<uint8_t>& bytes, size_t offset) {
+    return static_cast<uint32_t>(bytes[offset]) |
+        (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+        (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+        (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+}
+
+static void inspectXbeLocked() {
+    g_xbe_entry = 0;
+    g_xbe_kernel_thunk = 0;
+    g_xbe_validation = "default.xbe not found";
+    std::ifstream input(g_game_dir + "/default.xbe",
+                        std::ios::binary | std::ios::ate);
+    if (!input) return;
+    const auto length = input.tellg();
+    g_xbe_image.clear();
+    if (length < 0x164) { g_xbe_validation = "XBE header truncated"; return; }
+    if (static_cast<uint64_t>(length) > 512ull * 1024ull * 1024ull) {
+        g_xbe_validation = "XBE exceeds 512 MiB safety limit";
+        return;
+    }
+    g_xbe_image.resize(static_cast<size_t>(length));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(g_xbe_image.data()), length)) {
+        g_xbe_image.clear();
+        g_xbe_validation = "Could not read complete XBE image";
+        return;
+    }
+    std::vector<uint8_t> header(g_xbe_image.begin(),
+                                g_xbe_image.begin() + 0x164);
+    if (header[0] != 'X' || header[1] != 'B' ||
+        header[2] != 'E' || header[3] != 'H') {
+        g_xbe_validation = "Invalid XBEH signature";
+        return;
+    }
+    const uint32_t base = readLe32(header, 0x104);
+    const uint32_t imageSize = readLe32(header, 0x10C);
+    const uint32_t entryRaw = readLe32(header, 0x128);
+    const uint32_t thunkRaw = readLe32(header, 0x158);
+    const uint32_t retailEntry = entryRaw ^ 0xA8FC57ABu;
+    const uint32_t debugEntry = entryRaw ^ 0x94859D4Bu;
+    const uint64_t imageEnd = static_cast<uint64_t>(base) + imageSize;
+    const bool retail = retailEntry >= base && retailEntry < imageEnd;
+    const bool debug = debugEntry >= base && debugEntry < imageEnd;
+    if (!retail && !debug) {
+        g_xbe_validation = "XBEH valid, but encoded entry is outside image";
+        return;
+    }
+    const bool isDebug = !retail && debug;
+    g_xbe_entry = isDebug ? debugEntry : retailEntry;
+    g_xbe_kernel_thunk = thunkRaw ^ (isDebug ? 0xEFB1F152u : 0x5B6D40B6u);
+    g_xbe_validation = (g_xbe_entry && g_xbe_kernel_thunk)
+        ? "XBEH valid; decoded entry and kernel thunk"
+        : "XBEH valid, but decoded entry point or kernel thunk is zero";
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap do runtime (ordem do main.c do desktop, passos 1-7)
+// ---------------------------------------------------------------------------
+// Roda na render thread, que e a thread dona do contexto EGL e do TLS
+// de registradores do jogo (MemoryLayoutInit poe g_esp = XBOX_STACK_TOP
+// na thread que a chama -- o jogador nunca toca no TLS do jogo).
+
+static void shutdownRuntimeLocked() {
+    appendPlayerLog("Runtime: shutdown requested");
+    if (!g_libgame_loaded) {
+        appendPlayerLog("Runtime: nothing to shut down (libgame not loaded)");
+        return;
+    }
+    if (g_kernel_started) {
+        g_rt.kernel_shutdown();
+        g_kernel_started = false;
+    }
+    if (g_memory_started) {
+        g_rt.memory_layout_shutdown();
+        g_memory_started = false;
+    }
+    appendPlayerLog("Runtime: shutdown complete");
+}
+
+static void initializeRuntimeLocked() {
+    // Switches genericos do runtime, so se ainda nao definidos (o
+    // testador pode sobrescrever pelo ambiente). Os valores sao os do
+    // main.c do desktop / MOH, menos os especificos do MOH (RECOMP_FPS
+    // e RECOMP_APU_LAG*, que nao existem no 0.19.0 ou sao do jogo).
+    // RECOMP_KEBUGCHECK_HALT tem default 1 no proprio runtime (patch
+    // 7a); RECOMP_FILE_CASE_INSENSITIVE nao e preciso (o 0.19.0 ja tem
+    // fold_case em kernel_path.c).
+    static const char* const kRuntimeDefaults[][2] = {
+        {"RECOMP_PB_EXEC", "1"},
+        {"RECOMP_VBLANK", "paced"},
+        {"RECOMP_AC97_READY", "1"},
+        {"RECOMP_GUEST_LOCK", "1"},
+        {"RECOMP_TITLE_KEVENTS", "1"},
+        {"RECOMP_DISPATCH_GATE", "1"},
+        {"RECOMP_FLUSH_AHEAD", "262144"},
+    };
+    for (const auto& kv : kRuntimeDefaults) {
+        if (!getenv(kv[0])) setenv(kv[0], kv[1], 1);
+    }
+    appendPlayerLog("Runtime: generic runtime switches configured");
+
+    if (!resolve_runtime()) {
+        g_runtime_stage.store(-1);
+        return;
+    }
+    // O jogo precisa da surface ANTES de criar o device: entrega a
+    // surface corrente agora que set_egl_surface existe (no primeiro
+    // boot attachSurface ainda nao podia entregar).
+    g_rt.set_egl_surface(g_egl_display, g_egl_surface, g_egl_width,
+                         g_egl_height);
+    appendPlayerLog("Runtime: EGL surface delivered to D3D8 backend");
+    if (g_xbe_image.empty() || !g_xbe_entry || !g_xbe_kernel_thunk) {
+        g_runtime_stage.store(-1);
+        g_runtime_status = "no valid XBE imported";
+        appendPlayerLog("Runtime: no valid XBE; cannot start");
+        return;
+    }
+
+    logStep("BEGIN", "MemoryLayoutInit");
+    g_runtime_status = "mapping Xbox guest memory and loading XBE sections";
+    if (!g_rt.memory_layout_init(g_xbe_image.data(), g_xbe_image.size())) {
+        g_runtime_stage.store(-1);
+        g_runtime_status = "Xbox guest memory initialization failed";
+        appendPlayerLog("Runtime: guest memory initialization FAILED");
+        logStep("END", "MemoryLayoutInit FAILED");
+        return;
+    }
+    g_memory_started = true;
+    appendPlayerLog("Runtime: Xbox guest memory initialized");
+    logStep("END", "MemoryLayoutInit");
+
+    // APU bootstrap, em ordem de desktop: logo apos MemoryLayoutInit,
+    // antes do OHCI e do kernel, com os registradores travados por
+    // RECOMP_AC97_READY. Sem ele, o DirectSound do jogo gira para
+    // sempre no handshake do DSP (gap #2 do BOOT-HANG-DIAGNOSIS).
+    logStep("BEGIN", "APU bootstrap");
+    void* apu_state = g_rt.apu_init_standalone(
+        static_cast<uint8_t*>(g_rt.get_memory_base()));
+    if (!apu_state) {
+        g_runtime_stage.store(-1);
+        g_runtime_status = "emulated APU failed to initialise";
+        appendPlayerLog("Runtime: emulated APU FAILED to initialise");
+        logStep("END", "APU bootstrap FAILED");
+        shutdownRuntimeLocked();
+        return;
+    }
+    *g_rt.apu_state_ptr = apu_state;
+    appendPlayerLog("Runtime: emulated APU up");
+    logStep("END", "APU bootstrap");
+
+    // Entrada: OHCI para o jogo enumerar um pad, e a camada de input.
+    // O provedor de pad do app (toque/gamepad) e 7b; aqui o pad 0
+    // responde so pelo teclado virtual do runtime.
+    logStep("BEGIN", "OHCI+InputInit");
+    g_rt.ohci_init();
+    g_rt.input_init();
+    g_runtime_stage.store(2);
+    logStep("END", "OHCI+InputInit");
+
+    logStep("BEGIN", "kernel_init");
+    g_rt.kernel_init();
+    g_kernel_started = true;
+    appendPlayerLog("Runtime: Xbox kernel initialized");
+    logStep("END", "kernel_init");
+    g_runtime_stage.store(3);
+
+    // Desktop order (main.c Step 4): game/save paths apos o kernel,
+    // antes da ponte de thunks.
+    const std::string save_dir = g_game_dir + "/../saves";
+    g_rt.path_init(g_game_dir.c_str(), save_dir.c_str());
+    appendPlayerLog("Runtime: game/save paths set");
+
+    uint32_t thunk_va = 0, thunk_count = 0;
+    g_rt.get_thunk_address(&thunk_va, &thunk_count);
+    if (!g_rt.get_memory_base() || !thunk_va || !thunk_count) {
+        g_runtime_stage.store(-2);
+        g_runtime_status =
+            "guest memory loaded, but XBE kernel thunk table is unavailable";
+        appendPlayerLog("Runtime: kernel thunk table validation FAILED");
+        shutdownRuntimeLocked();
+        return;
+    }
+
+    logStep("BEGIN", "kernel bridge");
+    g_rt.kernel_bridge_init();
+    appendPlayerLog("Runtime: Xbox kernel thunk bridge installed");
+    logStep("END", "kernel bridge");
+    g_runtime_stage.store(4);
+
+    logStep("BEGIN", "dispatcher lookup");
+    if (!g_rt.recomp_lookup(g_xbe_entry)) {
+        g_runtime_stage.store(-3);
+        g_runtime_status =
+            "kernel ready, but generated dispatcher has no function "
+            "for the XBE entry VA";
+        appendPlayerLog("Runtime: generated dispatcher lookup FAILED");
+        logStep("END", "dispatcher lookup FAILED");
+        shutdownRuntimeLocked();
+        return;
+    }
+    appendPlayerLog("Runtime: generated dispatcher lookup succeeded");
+    logStep("END", "dispatcher lookup");
+
+    // Desktop order (main.c Step 6/7): tabela flat de dispatch antes do
+    // jogo rodar. Sem ela, cada chamada indireta faz busca binaria em
+    // toda a tabela de funcoes. Falha nao e fatal (a busca continua).
+    logStep("BEGIN", "recomp_dispatch_init");
+    if (!g_rt.dispatch_init())
+        appendPlayerLog("Runtime: flat dispatch unavailable; "
+                        "indirect calls will use the binary search");
+    else
+        appendPlayerLog("Runtime: flat dispatch table built");
+    logStep("END", "recomp_dispatch_init");
+    g_runtime_stage.store(5);
+    g_runtime_status = "starting recompiled XBE entry point";
+
+    entry_fn entry = g_rt.recomp_lookup(g_xbe_entry);
+    if (!entry) {
+        g_runtime_stage.store(-3);
+        g_runtime_status =
+            "kernel ready, but generated dispatcher has no function "
+            "for the XBE entry VA";
+        shutdownRuntimeLocked();
+        return;
+    }
+    appendPlayerLog("Runtime: calling generated XBE entry point");
+
+    // Instala o handler de falta MMIO agora: os traps foram armados em
+    // MemoryLayoutInit/OhciInit, e daqui em diante qualquer acesso do
+    // jogo aos registradores tem de chegar a xbox_PosixMmioFault.
+    installMmioFaultHandler();
+
+    entry();
+    appendPlayerLog("Runtime: entry point returned");
+    shutdownRuntimeLocked();
+    g_runtime_stage.store(6);
+    g_runtime_status = "game exited";
+}
+
+// ---------------------------------------------------------------------------
+// Render thread: EGL + loop de espera + bootstrap sob demanda
+// ---------------------------------------------------------------------------
+
+static void renderLoop(ANativeWindow* window) {
+    g_stage.store(1);
+    g_error.store(0);
+    g_frames.store(0);
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+        appendPlayerLog("Renderer: eglInitialize failed");
+        ANativeWindow_release(window);
+        g_running.store(false);
+        return;
+    }
+    const EGLint configAttrs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_NONE
+    };
+    EGLConfig config = nullptr;
+    EGLint configCount = 0;
+    if (!eglChooseConfig(display, configAttrs, &config, 1, &configCount) ||
+        configCount < 1) {
+        appendPlayerLog("Renderer: eglChooseConfig failed");
+        eglTerminate(display);
+        ANativeWindow_release(window);
+        g_running.store(false);
+        return;
+    }
+    const EGLint contextAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    EGLContext context =
+        eglCreateContext(display, config, EGL_NO_CONTEXT, contextAttrs);
+    if (context == EGL_NO_CONTEXT) {
+        appendPlayerLog("Renderer: EGL context creation failed");
+        eglTerminate(display);
+        ANativeWindow_release(window);
+        g_running.store(false);
+        return;
+    }
+
+    // A surface EGL e destacavel: a thread de UI so enfileira pedidos;
+    // todas as chamadas EGL ficam na render thread, dona da surface.
+    EGLSurface surface = EGL_NO_SURFACE;
+    bool surface_attached = false;
+    auto detachSurface = [&]() {
+        if (surface != EGL_NO_SURFACE) {
+            eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                           EGL_NO_CONTEXT);
+            eglDestroySurface(display, surface);
+            surface = EGL_NO_SURFACE;
+        }
+        if (g_rt.set_egl_surface)
+            g_rt.set_egl_surface(EGL_NO_DISPLAY, EGL_NO_SURFACE, 0, 0);
+        g_egl_display = EGL_NO_DISPLAY;
+        g_egl_surface = EGL_NO_SURFACE;
+        g_egl_width = 0;
+        g_egl_height = 0;
+        if (window) { ANativeWindow_release(window); window = nullptr; }
+        surface_attached = false;
+    };
+    auto attachSurface = [&](ANativeWindow* newWindow) -> bool {
+        if (!newWindow) return false;
+        EGLSurface newSurface =
+            eglCreateWindowSurface(display, config, newWindow, nullptr);
+        if (newSurface == EGL_NO_SURFACE) return false;
+        if (!eglMakeCurrent(display, newSurface, newSurface, context)) {
+            eglDestroySurface(display, newSurface);
+            return false;
+        }
+        GLint w = 0, h = 0;
+        eglQuerySurface(display, newSurface, EGL_WIDTH, &w);
+        eglQuerySurface(display, newSurface, EGL_HEIGHT, &h);
+        surface = newSurface;
+        window = newWindow;
+        surface_attached = true;
+        g_egl_display = display;
+        g_egl_surface = newSurface;
+        g_egl_width = (int)w;
+        g_egl_height = (int)h;
+        // A surface so pode ser entregue ao runtime depois que a
+        // libgame.so foi carregada (o simbolo vive nela). Antes do
+        // primeiro start, set_egl_surface e nulo e a entrega acontece
+        // no bootstrap; depois, cada reattach entrega de novo.
+        // (Na pratica o start carrega a libgame antes de entry(); a
+        // entrega aqui cobre o reattach com o jogo ja rodando.)
+        if (g_rt.set_egl_surface)
+            g_rt.set_egl_surface(display, surface, (int)w, (int)h);
+        return true;
+    };
+    if (!attachSurface(window)) {
+        appendPlayerLog("Renderer: EGL window surface creation failed");
+        eglDestroyContext(display, context);
+        eglTerminate(display);
+        ANativeWindow_release(window);
+        g_running.store(false);
+        return;
+    }
+
+    // Nunca rodar codigo do jogo no arranque do processo: o usuario
+    // pede o start explicitamente, depois da importacao do XBE.
+    appendPlayerLog("Renderer: EGL context ready; waiting for explicit game start");
+    g_stage.store(4);
+
+    // Sem warm-up D3D via COM: o jogo cria o proprio device pelo thunk
+    // do kernel quando entry() roda; o ramo EGL de d3d_CreateDevice usa
+    // a display/surface entregues acima. Enquanto espera, so um clear
+    // GLES (tela de espera) para provar que o contexto esta vivo.
+    while (g_running.load()) {
+        {
+            std::lock_guard<std::mutex> lock(g_surface_mutex);
+            if (g_detach_requested) {
+                g_detach_requested = false;
+                if (g_pending_window) {
+                    ANativeWindow_release(g_pending_window);
+                    g_pending_window = nullptr;
+                }
+                detachSurface();
+                appendPlayerLog(
+                    "Renderer: surface detached; guest keeps running in background");
+            }
+            if (g_pending_window) {
+                ANativeWindow* newWindow = g_pending_window;
+                g_pending_window = nullptr;
+                detachSurface();
+                if (attachSurface(newWindow)) {
+                    appendPlayerLog(
+                        "Renderer: surface reattached; presenting resumed");
+                } else {
+                    appendPlayerLog(
+                        "Renderer: surface reattach failed; guest keeps "
+                        "running without presenting");
+                    ANativeWindow_release(newWindow);
+                }
+            }
+        }
+        if (g_start_requested.exchange(false)) {
+            appendPlayerLog("UI: render thread accepted game start request");
+            std::lock_guard<std::mutex> lock(g_game_dir_mutex);
+            initializeRuntimeLocked();
+            {
+                char line[256];
+                snprintf(line, sizeof(line),
+                         "UI: initialization attempt finished; runtime_stage=%d "
+                         "status=%s",
+                         g_runtime_stage.load(), g_runtime_status.c_str());
+                appendPlayerLog(line);
+            }
+            // entry() bloqueia a render thread enquanto o jogo roda; ao
+            // voltar, o jogo terminou: sai do loop e desmonta o EGL.
+            if (g_runtime_stage.load() == 6) break;
+            // Se o boot falhou, volta a esperar outro pedido de start
+            // (o usuario pode corrigir o jogo e tentar de novo).
+            if (g_runtime_stage.load() < 0) {
+                appendPlayerLog(
+                    "UI: boot failed; waiting for another start request");
+            }
+        }
+        if (surface_attached) {
+            glClearColor(23.0f / 255.0f, 54.0f / 255.0f, 93.0f / 255.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            eglSwapBuffers(display, surface);
+            g_frames.fetch_add(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_game_dir_mutex);
+        shutdownRuntimeLocked();
+        appendPlayerLog("Renderer: EGL teardown complete");
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_surface_mutex);
+        if (g_pending_window) {
+            ANativeWindow_release(g_pending_window);
+            g_pending_window = nullptr;
+        }
+        g_detach_requested = false;
+    }
+    detachSurface();
+    eglDestroyContext(display, context);
+    eglTerminate(display);
+    g_running.store(false);
+}
+
+// ---------------------------------------------------------------------------
+// JNI
+// ---------------------------------------------------------------------------
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeConfigureLogging(
+    JNIEnv* env, jobject, jstring directory) {
+    const char* chars =
+        directory ? env->GetStringUTFChars(directory, nullptr) : nullptr;
+    if (chars) {
+        snprintf(g_log_path, sizeof(g_log_path), "%s/player-runtime.log",
+                 chars);
+        env->ReleaseStringUTFChars(directory, chars);
+        // Redireciona o stderr do processo para o log: os fprintf do
+        // runtime passam a chegar ao arquivo partilhavel.
+        int fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                      0600);
+        if (fd >= 0) {
+            (void)dup2(fd, STDERR_FILENO);
+            // fd fica aberto de proposito ate o fim do processo.
+        }
+        appendPlayerLog("Diagnostics: player log started");
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeSetGameDirectory(
+    JNIEnv* env, jobject, jstring path) {
+    const char* chars = path ? env->GetStringUTFChars(path, nullptr) : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_game_dir_mutex);
+        g_game_dir = chars ? chars : "";
+        inspectXbeLocked();
+        char importMessage[256];
+        snprintf(importMessage, sizeof(importMessage),
+                 "Import: XBE bytes=%zu entry=0x%08X thunk=0x%08X validation=%s",
+                 g_xbe_image.size(), g_xbe_entry, g_xbe_kernel_thunk,
+                 g_xbe_validation.c_str());
+        appendPlayerLog(importMessage);
+        if (!g_xbe_image.empty() && g_xbe_entry && g_xbe_kernel_thunk) {
+            g_runtime_stage.store(1);
+            g_runtime_status = "waiting for EGL render thread";
+        }
+        g_xbe_entry_cached = g_xbe_entry;
+        g_xbe_thunk_cached = g_xbe_kernel_thunk;
+        g_xbe_bytes_cached = g_xbe_image.size();
+        snprintf(g_xbe_validation_cached, sizeof(g_xbe_validation_cached),
+                 "%s", g_xbe_validation.c_str());
+    }
+    if (chars) env->ReleaseStringUTFChars(path, chars);
+    g_start_requested.store(false);
+    appendPlayerLog("Import: game directory selected and XBE inspected");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeRequestGameStart(
+    JNIEnv*, jobject) {
+    g_start_requested.store(true);
+    char line[192];
+    snprintf(line, sizeof(line),
+             "UI: game start requested; renderer_running=%d xbe_bytes=%zu "
+             "entry=0x%08X thunk=0x%08X libgame=%d",
+             g_running.load() ? 1 : 0, g_xbe_image.size(), g_xbe_entry,
+             g_xbe_kernel_thunk, g_libgame_loaded ? 1 : 0);
+    appendPlayerLog(line);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeStatus(
+    JNIEnv* env, jobject) {
+    char message[512];
+    const bool xbeReady =
+        !g_xbe_image.empty() && g_xbe_entry && g_xbe_kernel_thunk;
+    snprintf(message, sizeof(message),
+             "stage=%d render_frames=%llu error=0x%08X libgame=%s. XBE %s "
+             "(%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s).",
+             g_stage.load(), g_frames.load(),
+             static_cast<unsigned int>(g_error.load()),
+             g_libgame_loaded ? "loaded" : "not loaded",
+             xbeReady ? "imported" : "not imported", g_xbe_bytes_cached,
+             g_xbe_validation_cached, g_xbe_entry_cached, g_xbe_thunk_cached,
+             g_runtime_stage.load(), g_runtime_status.c_str());
+    return env->NewStringUTF(message);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeStart(
+    JNIEnv* env, jobject, jobject javaSurface) {
+    ANativeWindow* newWindow = ANativeWindow_fromSurface(env, javaSurface);
+    if (!newWindow) {
+        appendPlayerLog("Renderer: nativeStart got no window; surface ignored");
+        return;
+    }
+    if (g_running.exchange(true)) {
+        // Render thread ja viva (rotacao, ou volta do background):
+        // enfileira um reattach da surface. O jogo continua rodando.
+        std::lock_guard<std::mutex> lock(g_surface_mutex);
+        if (g_pending_window) ANativeWindow_release(g_pending_window);
+        g_pending_window = newWindow;
+        appendPlayerLog("Renderer: surface reattach queued");
+        return;
+    }
+    if (g_thread.joinable()) g_thread.join();
+    g_thread = std::thread(renderLoop, newWindow);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeSurfaceLost(
+    JNIEnv*, jobject) {
+    // So a surface EGL vai embora. A render thread continua e o jogo
+    // continua rodando; o present volta no proximo nativeStart.
+    // Deliberadamente nao e nativeStop: parar aqui e o que matava o
+    // jogo a cada ida para o background no MOH.
+    std::lock_guard<std::mutex> lock(g_surface_mutex);
+    g_detach_requested = true;
+    appendPlayerLog("Renderer: surface loss reported; detach queued");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeShutdown(
+    JNIEnv*, jobject) {
+    g_running.store(false);
+    std::lock_guard<std::mutex> lock(g_game_dir_mutex);
+    shutdownRuntimeLocked();
+    g_runtime_status = "runtime shut down";
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeStop(
+    JNIEnv*, jobject) {
+    g_running.store(false);
+    if (g_thread.joinable()) g_thread.join();
+}

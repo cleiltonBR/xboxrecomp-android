@@ -14,3 +14,8 @@ dependencyResolutionManagement {
 }
 rootProject.name = "xboxrecomp-proof"
 include ':app'
+// Passo 7a: jogador generico (GameActivity + EGL + JNI por dlopen).
+// O workflow android-proof.yml atual so compila :app (paths app/**);
+// o :player so entra no CI quando o workflow for estendido (7d, ou
+// agente principal via navegador -- workflow nao vai pelo conector).
+include ':player'
