@@ -1,0 +1,10 @@
+.gradle/
+local.properties
+*.iml
+.idea/
+build/
+app/build/
+__pycache__/
+*.pyc
+# libcapstone.so e gerado no CI a partir do fonte (ver o workflow); nao versionar.
+app/src/main/python/capstone/lib/libcapstone.so
