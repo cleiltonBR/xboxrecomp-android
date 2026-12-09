@@ -22,9 +22,10 @@ name: Package game (XboxRecomp)
 #      full-build3.sh do passo 3, validados: 55/55 arquivos) e o C gerado
 #      com o clang ARM64 (API 26), e linka libgame.so. Comandos validados
 #      localmente no passo 6 (recompiled.c do XBE sintetico + dispatch +
-#      stub manual): link exit 0, recomp_lookup e recomp_lookup_manual
-#      definidos, unico indefinido nao-sistema e memfd_create (weak,
-#      residuo conhecido do passo 2).
+#      manual do template): link exit 0, recomp_lookup,
+#      recomp_lookup_manual, recomp_unimpl, recomp_icall_fail_log e
+#      recomp_icall_not_code_log definidos, unico indefinido nao-sistema
+#      e memfd_create (weak, residuo conhecido do passo 2).
 #   4. Publica o artefato game-<slug>-native (libgame.so + C gerado + log).
 #   5. (7d-2) Monta o APK do jogo com Gradle (:player:assembleDebug):
 #      copia a libgame.so para player/src/main/jniLibs/arm64-v8a/ (o
@@ -42,9 +43,18 @@ name: Package game (XboxRecomp)
 # O QUE ESTE WORKFLOW NAO FAZ (de proposito): GameService (7d-3),
 # polling/download no tool app (7e), Vulkan/Turnip.
 #
-# NOTA: recomp_lookup_manual vem de um stub gerado aqui (retorna NULL).
-# O arquivo manual de cada jogo (template recomp_manual.c) o substitui
-# quando o jogo tiver o seu — o stub so existe para o link validar.
+# NOTA (fix dlopen, run #7, 2026-12-09): o manual do jogo e o
+# templates/new-game/src/recomp_manual.c do XboxRecomp, compilado aqui
+# (nao um stub). Ele define recomp_lookup_manual (retorna NULL por
+# padrao, sem overrides) E recomp_unimpl, recomp_icall_fail_log e
+# recomp_icall_not_code_log — os 3 ultimos sao referenciados pelo C
+# gerado e nao existem em nenhum outro lugar do runtime. A versao
+# anterior compilava um stub com SÓ recomp_lookup_manual: o link
+# passava (o linker aceita indefinidos em .so), mas o jogador faz
+# dlopen("libgame.so", RTLD_NOW) e falhava no primeiro simbolo
+# indefinido -> status "libgame.so not found (no game installed)" no
+# aparelho. O template so usa externs do runtime (g_icall_trace*,
+# g_eax, g_xbox_mem_offset, definidos em xbox_memory_layout.c).
 
 on:
   workflow_dispatch:
@@ -167,18 +177,24 @@ jobs:
           GAME="$GITHUB_WORKSPACE/games/${{ inputs.game }}"
           OUT="$RUNNER_TEMP/game-out"
           mkdir -p "$OUT"
-          # Stub temporario de recomp_lookup_manual (ver cabecalho).
-          cat > "$OUT/recomp_manual_stub.c" <<'EOF'
-          #include <stdint.h>
-          typedef void (*recomp_func_t)(void);
-          recomp_func_t recomp_lookup_manual(uint32_t xbox_va) { (void)xbox_va; return 0; }
-          EOF
+          # CORRECAO dlopen (fix run #7, 2026-12-09): compila o
+          # templates/new-game/src/recomp_manual.c do XboxRecomp no
+          # lugar do stub. O stub so definia recomp_lookup_manual; o
+          # C gerado tambem referencia recomp_unimpl,
+          # recomp_icall_fail_log e recomp_icall_not_code_log, que so
+          # existem no template. Sem eles, o link passa (o linker
+          # aceita indefinidos em .so), mas o jogador faz
+          # dlopen("libgame.so", RTLD_NOW) e falha no primeiro simbolo
+          # indefinido -> "libgame.so not found (no game installed)".
+          # O template define os 4 (lookup_manual retorna NULL por
+          # padrao) e so usa externs do runtime (g_icall_trace*,
+          # g_eax, g_xbox_mem_offset, em xbox_memory_layout.c).
           $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" -I"$GAME" \
             -c "$GAME/recompiled.c" -o "$OUT/recompiled.o"
           $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" -I"$GAME" \
             -c "$GAME/recomp_dispatch.c" -o "$OUT/dispatch.o"
           $CC -std=c11 -O2 -fPIC -I"$SRC/templates/runtime" \
-            -c "$OUT/recomp_manual_stub.c" -o "$OUT/manual.o"
+            -c "$SRC/templates/new-game/src/recomp_manual.c" -o "$OUT/manual.o"
           # Stubs de alvos nao resolvidos (fix run #2): a ponte gera
           # recomp_stubs_unresolved.c quando o jogo tem saltos p/ o
           # meio de funcoes (MOH: 242 alvos). Uploads antigos nao o
@@ -209,6 +225,10 @@ jobs:
           ls -l "$OUT/libgame.so"
           echo "--- recomp_lookup* definidos? ---"
           "$TC/llvm-nm" -D "$OUT/libgame.so" | grep -E "recomp_lookup|recomp_dispatch_init" || exit 1
+          echo "--- manual (template) definidos? (fix dlopen run #7) ---"
+          "$TC/llvm-nm" -D "$OUT/libgame.so" \
+            | grep -E "recomp_unimpl|recomp_icall_fail_log|recomp_icall_not_code_log|recomp_lookup_manual" \
+            || exit 1
           echo "--- indefinidos nao-sistema (esperado: so memfd_create, weak) ---"
           "$TC/llvm-nm" -D --undefined-only "$OUT/libgame.so" \
             | awk '{print $NF}' | grep -v "@LIBC" \
