@@ -3,13 +3,16 @@ name: Package game (XboxRecomp)
 # Empacotamento do jogo recompilado no aparelho (passo 6, alternativa B).
 #
 # COMO DISPARAR: o app XboxRecomp, botao "Enviar para empacotar", sobe o C
-# gerado para games/<slug>/ (recompiled.c + recomp_dispatch.c +
-# recomp_functions.h) e dispara este workflow via workflow_dispatch
-# (POST .../actions/workflows/android-package-game.yml/dispatches, 204).
+# gerado para games/<slug>/ (recompiled.c.gz — o C compactado com gzip,
+# porque o .c cru em base64 passa do limite da Contents API, erro 422 —
+# + recomp_dispatch.c + recomp_functions.h) e dispara este workflow via
+# workflow_dispatch (POST .../actions/workflows/android-package-game.yml/dispatches, 204).
 # Tambem pode ser disparado a mao na aba Actions, informando o slug.
 #
 # O QUE ESTE WORKFLOW FAZ (v1):
-#   1. Le o C gerado de games/<slug>/.
+#   1. Le o C gerado de games/<slug>/ (recompiled.c.gz, descompactado
+#      para recompiled.c antes do build; o recompiled.c simples continua
+#      aceito, para compatibilidade).
 #   2. Clona o XboxRecomp v0.19.0 e aplica runtime-patches/android-0.19.0.patch
 #      (as adaptacoes Android dos passos 1-3: OpenSSL morto, guards
 #      __ANDROID__ no win32_compat.c, ramos ANDROID sem SDL2, AAudio,
@@ -74,11 +77,24 @@ jobs:
       - name: Check generated C exists
         run: |
           set -euo pipefail
-          for f in recompiled.c recomp_dispatch.c recomp_functions.h; do
-            test -f "games/${{ inputs.game }}/$f" \
-              || { echo "Falta games/${{ inputs.game }}/$f"; exit 1; }
+          GAME="games/${{ inputs.game }}"
+          for f in recomp_dispatch.c recomp_functions.h; do
+            test -f "$GAME/$f" \
+              || { echo "Falta $GAME/$f"; exit 1; }
           done
-          ls -l "games/${{ inputs.game }}/"
+          # O app sobe o C compactado (.gz): o .c cru do MOH tem ~71 MB
+          # e o base64 dele (~95 MB) e rejeitado pela Contents API com
+          # 422 "file is too large". O .c simples continua aceito.
+          if [ -f "$GAME/recompiled.c.gz" ]; then
+            echo "Descompactando recompiled.c.gz..."
+            gunzip -k "$GAME/recompiled.c.gz"
+            ls -l "$GAME/recompiled.c"
+          elif [ -f "$GAME/recompiled.c" ]; then
+            echo "Usando recompiled.c simples."
+          else
+            echo "Falta $GAME/recompiled.c(.gz)"; exit 1
+          fi
+          ls -l "$GAME/"
 
       - name: Clone XboxRecomp 0.19.0 and apply Android patches
         run: |
@@ -101,7 +117,7 @@ jobs:
           OBJ="$RUNNER_TEMP/obj"
           LIB="$RUNNER_TEMP/lib"
           mkdir -p "$OBJ" "$LIB"
-          CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Isrc/src -Isrc/src/kernel -Isrc/src/platform -Isrc/src/audio -Isrc/src/nv2a -Isrc/src/d3d -Isrc/src/apu -Isrc/src/input -Isrc/src/video"
+          CFLAGS="-std=c11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Isrc/src -Isrc/src/kernel -Isrc/src/platform -Isrc/src/audio -Isrc/src/nv2a -Isrc/src/usb -Isrc/src/d3d -Isrc/src/apu -Isrc/src/input -Isrc/src/video"
           cd "$SRC"
           FILES=$(find kernel audio nv2a usb platform -name '*.c' | sort)
           FILES="$FILES
