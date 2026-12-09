@@ -1,0 +1,82 @@
+name: Android proof build (Chaquopy)
+
+# Prova minima do passo 4/5 (alternativa B): app Android com o recompilador
+# XboxRecomp (Python) embutido via Chaquopy + libcapstone.so compilada com o NDK.
+# O .so do capstone NAO vai para o repositorio (binario): ele e compilado aqui,
+# a partir do fonte oficial 5.0.7, antes do build Gradle.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "build.gradle"
+      - "settings.gradle"
+      - "gradle.properties"
+      - ".github/workflows/android-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Install required Android SDK components
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build libcapstone.so for ARM64 with the NDK
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 5.0.7 https://github.com/capstone-engine/capstone.git "$RUNNER_TEMP/capstone"
+          cmake -S "$RUNNER_TEMP/capstone" -B "$RUNNER_TEMP/capstone/build-android" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/27.2.12479018/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF \
+            -DCAPSTONE_ARCHITECTURE_DEFAULT=OFF -DCAPSTONE_X86_SUPPORT=ON \
+            -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF -DCAPSTONE_INSTALL=OFF
+          cmake --build "$RUNNER_TEMP/capstone/build-android" --parallel 2
+          mkdir -p app/src/main/python/capstone/lib
+          cp "$RUNNER_TEMP/capstone/build-android/libcapstone.so" app/src/main/python/capstone/lib/libcapstone.so
+          "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" app/src/main/python/capstone/lib/libcapstone.so
+          file app/src/main/python/capstone/lib/libcapstone.so
+          ls -l app/src/main/python/capstone/lib/libcapstone.so
+
+      - name: Build debug APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Upload proof APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xboxrecomp-proof-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
