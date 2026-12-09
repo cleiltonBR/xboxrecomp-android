@@ -7,9 +7,10 @@ name: Android proof build (Chaquopy)
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/game-folder-picker]
     paths:
       - "app/**"
+      - "player/**"
       - "build.gradle"
       - "settings.gradle"
       - "gradle.properties"
@@ -71,12 +72,19 @@ jobs:
           file app/src/main/python/capstone/lib/libcapstone.so
           ls -l app/src/main/python/capstone/lib/libcapstone.so
 
-      - name: Build debug APK
-        run: gradle --no-daemon :app:assembleDebug
+      - name: Build debug APKs (tool + game player)
+        run: gradle --no-daemon :app:assembleDebug :player:assembleDebug
 
       - name: Upload proof APK
         uses: actions/upload-artifact@v4
         with:
           name: xboxrecomp-proof-debug
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload game player APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: xboxrecomp-player-debug
+          path: player/build/outputs/apk/debug/player-debug.apk
           if-no-files-found: error

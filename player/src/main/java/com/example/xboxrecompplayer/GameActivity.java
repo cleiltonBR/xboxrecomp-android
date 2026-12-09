@@ -2,6 +2,10 @@ package com.example.xboxrecompplayer;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.ContentResolver;
+import android.database.Cursor;
+import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -20,6 +24,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.IOException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Jogador generico XboxRecomp (passo 7a + entrada 7b).
@@ -74,6 +83,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             int lx, int ly, int rx, int ry);
 
     private TextView status;
+    private TextView folderStatus;
+    private Button startButton;
+    private Button chooseFolderButton;
+    private boolean gameFolderReady = false;
+    private static final int REQUEST_GAME_FOLDER = 4201;
+    private static final String PREFS_GAME_FOLDER = "game_folder";
+    private static final String PREF_TREE_URI = "tree_uri";
+    private final ExecutorService folderExecutor = Executors.newSingleThreadExecutor();
     private String gameSlug; // slug do jogo em assets/game.json (7d-2); null no build local
     private TouchControls touchControls;
     private final PadState touchState = new PadState();
@@ -160,7 +177,6 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         System.loadLibrary("player");
         gameSlug = readGameSlug();
         nativeConfigureLogging(getFilesDir().getAbsolutePath());
-        nativeSetGameDirectory(new File(getFilesDir(), "game").getAbsolutePath());
 
         // Parada pedida pela acao "Parar jogo" da notificacao, com a
         // Activity destruida: desligar o jogo sem montar a UI nem o
@@ -224,9 +240,28 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
         actions.setPadding(8, 4, 8, 8);
-        Button startButton = new Button(this);
+        folderStatus = new TextView(this);
+        folderStatus.setText("Nenhuma pasta de jogo selecionada.");
+        folderStatus.setTextColor(0xFFFFFFFF);
+        folderStatus.setPadding(12, 8, 12, 8);
+        actions.addView(folderStatus);
+
+        chooseFolderButton = new Button(this);
+        chooseFolderButton.setText("SELECIONAR PASTA DO JOGO");
+        chooseFolderButton.setOnClickListener(v -> {
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(picker, REQUEST_GAME_FOLDER);
+        });
+        actions.addView(chooseFolderButton);
+
+        startButton = new Button(this);
         startButton.setText("INICIAR JOGO");
+        startButton.setEnabled(false);
         startButton.setOnClickListener(v -> {
+            if (!gameFolderReady) return;
             nativeRequestGameStart();
             startBackgroundService();
             Toast.makeText(this, "Inicializacao do jogo solicitada.",
@@ -239,6 +274,121 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
         setContentView(root);
         status.post(refreshStatus);
+        String savedTree = getSharedPreferences(PREFS_GAME_FOLDER, MODE_PRIVATE)
+                .getString(PREF_TREE_URI, null);
+        if (savedTree != null) {
+            folderStatus.setText("Pasta salva encontrada. Preparando arquivos...");
+            importGameFolder(Uri.parse(savedTree));
+        }
+    }
+
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQUEST_GAME_FOLDER || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
+        Uri treeUri = data.getData();
+        int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        try {
+            getContentResolver().takePersistableUriPermission(treeUri, flags);
+            getSharedPreferences(PREFS_GAME_FOLDER, MODE_PRIVATE).edit()
+                    .putString(PREF_TREE_URI, treeUri.toString()).apply();
+            importGameFolder(treeUri);
+        } catch (Exception e) {
+            startButton.setEnabled(false);
+            folderStatus.setText("Nao foi possivel acessar a pasta: " + e.getMessage());
+        }
+    }
+
+    // O SAF fornece URIs; o runtime nativo precisa de um caminho POSIX.
+    // Importamos a arvore escolhida para filesDir/game e preservamos subpastas.
+    private void importGameFolder(Uri treeUri) {
+        gameFolderReady = false;
+        startButton.setEnabled(false);
+        chooseFolderButton.setEnabled(false);
+        folderStatus.setText("Importando arquivos da pasta selecionada...");
+        folderExecutor.execute(() -> {
+            File staging = new File(getFilesDir(), "game-import");
+            File destination = new File(getFilesDir(), "game");
+            try {
+                deleteRecursively(staging);
+                if (!staging.mkdirs() && !staging.isDirectory())
+                    throw new IOException("nao foi possivel criar pasta temporaria");
+                copyDocumentTree(treeUri, staging);
+                deleteRecursively(destination);
+                if (!staging.renameTo(destination))
+                    throw new IOException("nao foi possivel finalizar a importacao");
+                nativeSetGameDirectory(destination.getAbsolutePath());
+                runOnUiThread(() -> {
+                    gameFolderReady = true;
+                    startButton.setEnabled(true);
+                    chooseFolderButton.setEnabled(true);
+                    folderStatus.setText("Pasta importada. Arquivos disponiveis para o jogo.");
+                    Toast.makeText(this, "Pasta do jogo importada com sucesso.",
+                            Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                deleteRecursively(staging);
+                runOnUiThread(() -> {
+                    gameFolderReady = false;
+                    startButton.setEnabled(false);
+                    chooseFolderButton.setEnabled(true);
+                    folderStatus.setText("Falha ao importar a pasta: " + e.getMessage());
+                });
+            }
+        });
+    }
+
+    private void copyDocumentTree(Uri treeUri, File target) throws IOException {
+        ContentResolver resolver = getContentResolver();
+        Uri root = DocumentsContract.buildDocumentUriUsingTree(
+                treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+        copyDocumentChildren(resolver, treeUri, root, target);
+    }
+
+    private void copyDocumentChildren(ContentResolver resolver, Uri treeUri,
+            Uri parent, File target) throws IOException {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri, DocumentsContract.getDocumentId(parent));
+        String[] columns = { DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE };
+        try (Cursor cursor = resolver.query(childrenUri, columns, null, null, null)) {
+            if (cursor == null) throw new IOException("nao foi possivel listar a pasta");
+            while (cursor.moveToNext()) {
+                String id = cursor.getString(0);
+                String name = cursor.getString(1);
+                String mime = cursor.getString(2);
+                if (name == null || name.isEmpty() || name.equals(".") || name.equals("..")
+                        || name.contains("/") || name.contains("\\\\")) continue;
+                File output = new File(target, name);
+                Uri document = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if (!output.mkdirs() && !output.isDirectory())
+                        throw new IOException("nao foi possivel criar subpasta " + name);
+                    copyDocumentChildren(resolver, treeUri, document, output);
+                } else {
+                    try (InputStream input = resolver.openInputStream(document);
+                            FileOutputStream stream = new FileOutputStream(output)) {
+                        if (input == null) throw new IOException("arquivo inacessivel: " + name);
+                        byte[] buffer = new byte[65536];
+                        int count;
+                        while ((count = input.read(buffer)) != -1) stream.write(buffer, 0, count);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) for (File child : children) deleteRecursively(child);
+        }
+        file.delete();
     }
 
     @Override
@@ -338,6 +488,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         nativeStop();
         stopBackgroundService();
+        folderExecutor.shutdown();
         super.onDestroy();
     }
 }
