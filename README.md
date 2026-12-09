@@ -45,9 +45,15 @@ O que a tela do app mostra ao abrir (`proof.check()`):
 - Passo 7a: jogador genérico em `player/` (`GameActivity` + EGL + JNI
   que carrega a `libgame.so` por `dlopen`/`dlsym` e roda o bootstrap do
   runtime na ordem do `main.c` do desktop). O jogador não conhece o
-  jogo: sem Title ID, sem paths, sem hooks. Ainda sem entrada (7b),
-  sem áudio end-to-end (7c) e sem APK do jogo (7d). O workflow
-  `android-proof.yml` atual só compila `:app` — o `:player` só entra
-  no CI quando o workflow for estendido (7d). Detalhes e inventário
+  jogo: sem Title ID, sem paths, sem hooks. Detalhes e inventário
   de reaproveitamento do port MOH em `PASSO7-7A-RESULTADO.md`
   (fora do repositório, no workspace).
+- Passo 7b: entrada do jogador — overlay de toque (`TouchControls`:
+  stick virtual, arrastar para olhar, botão FIRE, A/B/X/Y, D-pad,
+  shoulders, Start/Back) e gamepad físico (`GamepadInput`: KeyEvent/
+  MotionEvent), convergindo num `PadState` e indo ao runtime por
+  `nativeSetPadState` -> provedor `player_pad_*` no ramo ANDROID de
+  `xinput_device.c` (patch). Ainda sem áudio end-to-end (7c) e sem APK
+  do jogo (7d). O workflow `android-proof.yml` atual só compila `:app`
+  — o `:player` só entra no CI quando o workflow for estendido (7d).
+  Detalhes em `PASSO7-7B-RESULTADO.md` (fora do repositório).

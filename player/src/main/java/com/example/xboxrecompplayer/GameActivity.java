@@ -1,10 +1,16 @@
 package com.example.xboxrecompplayer;
 
 import android.app.Activity;
+import android.hardware.input.InputManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -14,21 +20,28 @@ import android.widget.Toast;
 import java.io.File;
 
 /**
- * Jogador generico XboxRecomp (passo 7a).
+ * Jogador generico XboxRecomp (passo 7a + entrada 7b).
  *
  * Uma SurfaceView entrega a surface EGL ao JNI; um botao pede o start
  * do jogo; um TextView mostra o status do runtime (polling de
  * nativeStatus()). Nada aqui conhece o jogo: sem Title ID, sem paths
  * de jogo, sem controles especificos.
  *
+ * Entrada (7b, portada do MOH): o overlay de toque (TouchControls) e
+ * o gamepad fisico (GamepadInput) escrevem cada um no seu PadState; a
+ * Activity faz o merge (botoes OR, analogico max, stick mais
+ * defletido) e envia o resultado por nativeSetPadState. Com um pad
+ * fisico conectado o overlay some (e volta ao desconectar). O estado
+ * vai para o runtime pelo provedor player_pad_* do ramo ANDROID de
+ * xinput_device.c, via dlsym em libgame.so.
+ *
  * O diretorio do jogo e filesDir/game (com default.xbe dentro) -- o
  * mesmo contrato do port MOH. Como os arquivos do jogo chegam la
- * (empacotados no APK ou importados) e decisao da 7d; nesta fase o
- * jogador sem jogo mostra o status e nao faz nada alem da tela de
- * espera EGL.
+ * (empacotados no APK ou importados) e decisao da 7d; sem jogo, o
+ * jogador mostra o status e a tela de espera EGL.
  *
- * Entrada de toque/gamepad (7b), servico em primeiro plano e audio
- * end-to-end (7c) ainda nao existem aqui.
+ * Servico em primeiro plano e audio end-to-end (7c) ainda nao existem
+ * aqui.
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
@@ -40,8 +53,36 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private native void nativeSetGameDirectory(String path);
     private native void nativeConfigureLogging(String directory);
     private native void nativeRequestGameStart();
+    private native void nativeSetPadState(int buttons, int a, int b, int x, int y,
+            int black, int white, int lt, int rt,
+            int lx, int ly, int rx, int ry);
 
     private TextView status;
+    private TouchControls touchControls;
+    private final PadState touchState = new PadState();
+    private final PadState padState = new PadState();
+    private boolean physicalPadConnected = false;
+    private InputManager inputManager;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    private final InputManager.InputDeviceListener deviceListener =
+            new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int id) {
+                    updateTouchVisibility();
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int id) {
+                    updateTouchVisibility();
+                }
+
+                @Override
+                public void onInputDeviceChanged(int id) {
+                    updateTouchVisibility();
+                }
+            };
+
     private final Runnable refreshStatus = new Runnable() {
         @Override
         public void run() {
@@ -52,6 +93,31 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             status.postDelayed(this, 1000);
         }
     };
+
+    /** Merge toque + gamepad e envia o resultado ao runtime. */
+    private void forwardMergedPad() {
+        PadState merged = new PadState();
+        merged.mergeFrom(touchState);
+        merged.mergeFrom(padState);
+        nativeSetPadState(
+                merged.buttons,
+                merged.analog[PadAnalog.A], merged.analog[PadAnalog.B],
+                merged.analog[PadAnalog.X], merged.analog[PadAnalog.Y],
+                merged.analog[PadAnalog.BLACK], merged.analog[PadAnalog.WHITE],
+                merged.analog[PadAnalog.LT], merged.analog[PadAnalog.RT],
+                merged.lx, merged.ly, merged.rx, merged.ry);
+    }
+
+    private void updateTouchVisibility() {
+        physicalPadConnected = GamepadInput.isGamepadConnected();
+        if (physicalPadConnected) {
+            touchControls.releaseAll();
+            touchState.clear();
+        }
+        touchControls.setVisibility(
+                physicalPadConnected ? View.GONE : View.VISIBLE);
+        forwardMergedPad();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -66,6 +132,32 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         root.addView(rendererSurface, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Overlay de toque acima da surface, abaixo da barra de status
+        // e do botao INICIAR JOGO (adicionados depois, ficam por cima
+        // e continuam recebendo o toque na area deles).
+        touchControls = new TouchControls(this);
+        touchControls.setListener(new TouchControls.Listener() {
+            @Override
+            public void onPadState(PadState state) {
+                if (physicalPadConnected) return; // o pad fisico manda na entrada
+                touchState.buttons = state.buttons;
+                touchState.analog = state.analog.clone();
+                touchState.lx = state.lx;
+                touchState.ly = state.ly;
+                touchState.rx = state.rx;
+                touchState.ry = state.ry;
+                forwardMergedPad();
+            }
+        });
+        root.addView(touchControls, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT));
+        updateTouchVisibility();
+        inputManager = (InputManager) getSystemService(INPUT_SERVICE);
+        if (inputManager != null) {
+            inputManager.registerInputDeviceListener(deviceListener, handler);
+        }
 
         status = new TextView(this);
         status.setText("XboxRecomp Player\n\nNenhum jogo instalado.");
@@ -97,6 +189,33 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (GamepadInput.handleKey(padState, event)) {
+            forwardMergedPad();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (GamepadInput.handleKey(padState, event)) {
+            forwardMergedPad();
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if (GamepadInput.handleMotion(padState, event)) {
+            forwardMergedPad();
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
+    }
+
+    @Override
     public void surfaceCreated(SurfaceHolder holder) {
         nativeStart(holder.getSurface());
     }
@@ -116,6 +235,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     @Override
     protected void onDestroy() {
+        if (inputManager != null) {
+            inputManager.unregisterInputDeviceListener(deviceListener);
+        }
         nativeStop();
         super.onDestroy();
     }

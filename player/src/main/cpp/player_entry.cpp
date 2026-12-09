@@ -13,9 +13,11 @@
 // `llvm-nm -D libgame.so | grep recomp_lookup|recomp_dispatch_init`).
 // O mesmo jogador serve a qualquer jogo: so a libgame.so muda.
 //
-// O que o jogador NAO faz (fases seguintes): entrada de toque/gamepad
-// (7b), audio end-to-end alem do bootstrap da APU (7c), APK do jogo
-// (7d), polling/download no tool app (7e). Sem SDL2, sem Vulkan.
+// O que o jogador NAO faz (fases seguintes): audio end-to-end alem
+// do bootstrap da APU (7c), APK do jogo (7d), polling/download no tool
+// app (7e). Sem SDL2, sem Vulkan. Entrada de toque/gamepad (7b) existe:
+// PadState + TouchControls + GamepadInput em Java, nativeSetPadState
+// aqui, provedor player_pad_* no ramo ANDROID de xinput_device.c.
 //
 // Adaptado do native_entry.cpp do port MOH (branch android-port-playable,
 // head bc64336): mesma ordem de bootstrap, mesmo padrao de surface
@@ -152,6 +154,8 @@ typedef int (*dispatch_init_fn)(void);
 typedef int (*posix_mmio_fault_fn)(void* ucontext, uintptr_t fault_addr);
 typedef void (*set_egl_surface_fn)(void* display, void* surface,
                                    int width, int height);
+typedef void (*pad_set_fn)(uint16_t buttons, const uint8_t analog[8],
+                           int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
 struct RuntimeApi {
     memory_layout_init_fn memory_layout_init = nullptr;
@@ -172,10 +176,26 @@ struct RuntimeApi {
     dispatch_init_fn dispatch_init = nullptr;
     posix_mmio_fault_fn posix_mmio_fault = nullptr;
     set_egl_surface_fn set_egl_surface = nullptr;
+    pad_set_fn pad_set = nullptr;  // opcional: so existe a partir da 7b
 };
 
 static void* g_libgame_handle = nullptr;
 static RuntimeApi g_rt;
+
+// Entrada (7b): o estado do pad 0 escrito pela UI (toque/gamepad) antes
+// da libgame.so existir fica aqui e e descarregado no resolve_runtime().
+// Depois do load, nativeSetPadState escreve direto no runtime. O flag
+// dirty preserva a semantica do MOH: o pad so passa a existir depois
+// de um primeiro write real, nunca por um flush de zeros no boot.
+struct PadSnapshot {
+    uint16_t buttons = 0;
+    uint8_t analog[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+};
+static std::mutex g_pad_mutex;
+static PadSnapshot g_pad_pending;
+static bool g_pad_pending_dirty = false;
+static bool g_pad_forwarded_once = false;
 
 static bool resolve_runtime(void) {
     if (g_libgame_loaded) return true;
@@ -228,6 +248,26 @@ static bool resolve_runtime(void) {
     RESOLVE(posix_mmio_fault, "xbox_PosixMmioFault");
     RESOLVE(set_egl_surface, "d3d8_android_set_egl_surface");
 #undef RESOLVE
+    // player_pad_set e OPCIONAL: uma libgame.so empacotada antes da 7b
+    // (patch sem o provedor) nao o exporta; o jogo roda sem entrada de
+    // toque/gamepad nesse caso, em vez de abortar o boot.
+    dlerror();
+    g_rt.pad_set = reinterpret_cast<pad_set_fn>(
+        dlsym(g_libgame_handle, "player_pad_set"));
+    if (g_rt.pad_set) {
+        {
+            std::lock_guard<std::mutex> lock(g_pad_mutex);
+            if (g_pad_pending_dirty) {
+                g_rt.pad_set(g_pad_pending.buttons, g_pad_pending.analog,
+                             g_pad_pending.lx, g_pad_pending.ly,
+                             g_pad_pending.rx, g_pad_pending.ry);
+            }
+        }
+        appendPlayerLog("Runtime: pad provider resolved (player_pad_set)");
+    } else {
+        appendPlayerLog("Runtime: player_pad_set not in libgame.so "
+                        "(packaging build before 7b); touch/gamepad disabled");
+    }
     dlerror();
     g_rt.apu_state_ptr = reinterpret_cast<void**>(
         dlsym(g_libgame_handle, "g_apu_state"));
@@ -448,8 +488,9 @@ static void initializeRuntimeLocked() {
     logStep("END", "APU bootstrap");
 
     // Entrada: OHCI para o jogo enumerar um pad, e a camada de input.
-    // O provedor de pad do app (toque/gamepad) e 7b; aqui o pad 0
-    // responde so pelo teclado virtual do runtime.
+    // O pad 0 responde pelo teclado virtual do runtime e pelo provedor
+    // do jogador (player_pad_set, 7b); sem estado injetado, o pad fica
+    // NOT_CONNECTED ate o primeiro toque/gamepad.
     logStep("BEGIN", "OHCI+InputInit");
     g_rt.ohci_init();
     g_rt.input_init();
@@ -788,6 +829,38 @@ Java_com_example_xboxrecompplayer_GameActivity_nativeRequestGameStart(
              g_running.load() ? 1 : 0, g_xbe_image.size(), g_xbe_entry,
              g_xbe_kernel_thunk, g_libgame_loaded ? 1 : 0);
     appendPlayerLog(line);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_xboxrecompplayer_GameActivity_nativeSetPadState(
+    JNIEnv*, jobject, jint buttons, jint a, jint b, jint x, jint y,
+    jint black, jint white, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {
+    // Mesma assinatura do MOH (14 ints: botoes + 8 analogicos + 4 eixos).
+    // Escreve sempre no snapshot pendente; se a libgame ja foi carregada,
+    // encaminha na hora para player_pad_set. Antes do load, o snapshot
+    // e descarregado no resolve_runtime() -- o toque antes do INICIAR
+    // JOGO nao se perde. Uma linha de log so no primeiro forward: o
+    // caminho e chamado a cada mudanca de entrada, nao pode logar sempre.
+    const uint8_t analog[8] = {
+        (uint8_t)a, (uint8_t)b, (uint8_t)x, (uint8_t)y,
+        (uint8_t)black, (uint8_t)white, (uint8_t)lt, (uint8_t)rt };
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    g_pad_pending.buttons = (uint16_t)buttons;
+    memcpy(g_pad_pending.analog, analog, sizeof g_pad_pending.analog);
+    g_pad_pending.lx = (int16_t)lx;
+    g_pad_pending.ly = (int16_t)ly;
+    g_pad_pending.rx = (int16_t)rx;
+    g_pad_pending.ry = (int16_t)ry;
+    g_pad_pending_dirty = true;
+    if (g_rt.pad_set) {
+        g_rt.pad_set(g_pad_pending.buttons, g_pad_pending.analog,
+                     g_pad_pending.lx, g_pad_pending.ly,
+                     g_pad_pending.rx, g_pad_pending.ry);
+        if (!g_pad_forwarded_once) {
+            g_pad_forwarded_once = true;
+            appendPlayerLog("Input: first pad state forwarded to runtime");
+        }
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL

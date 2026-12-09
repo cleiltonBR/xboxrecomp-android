@@ -642,21 +642,115 @@ diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
 index 5175387..790fd24 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
-@@ -171,6 +171,66 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
+@@ -171,6 +171,162 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
  }
  
  /* ======================================================================== */
 +#elif defined(__ANDROID__)
-+/* Android input is injected into the shared virtual-key table by the native
-+ * activity. Until a host-controller provider is attached, do not pretend a
-+ * physical gamepad is connected. */
-+/* Port generico (passo 3): sem provedor de pad do app. No MOH, o toque /
-+ * gamepad fisico / autopilot escrevem o estado do pad 0 atraves de
-+ * moh_android_pad_merge()/moh_android_pad_present() (moh_android_input.c,
-+ * codigo do app, nao do xboxrecomp); aqui o pad 0 responde so pelo teclado
-+ * virtual (xbox_InputKeySet -> xbox_InputKeyboardPoll). Um app que queira
-+ * injetar um pad fisico reanexa o seu merge neste ponto. */
++/* Provedor de pad do app (passo 7b): o jogador generico injeta UM estado
++ * de pad da porta 0 -- toque (TouchControls) e gamepad fisico
++ * (GamepadInput) -- atraves de player_pad_set(), resolvido pelo jogador
++ * por dlsym em libgame.so. O merge acontece aqui porque os dois caminhos
++ * do guest (relatorio USB e ordinais XInput do kernel) leem atraves de
++ * xbox_InputGetState. Mecanismo portado de moh_android_input.c do port
++ * MOH (branch android-port-playable); os nomes sao genericos e o
++ * provedor vive neste arquivo (nao ha arquivo novo: este .c ja e
++ * compilado pelo workflow de empacotamento).
++ *
++ * Threading: o escritor e a UI thread do Android (via JNI); o leitor
++ * e o poll do guest (render/guest thread). Um mutex, uma copia por
++ * snapshot; um press visto um poll atras e indistinguivel de um feito
++ * um poll depois. */
++#include <pthread.h>
++
++static pthread_mutex_t s_pad_lock = PTHREAD_MUTEX_INITIALIZER;
++static XBOX_GAMEPAD s_pad;
++static int s_pad_present;
++static uint32_t s_pad_packet;
 +static DWORD g_android_packet[XBOX_MAX_CONTROLLERS];
++
++void player_pad_set(uint16_t buttons, const uint8_t analog[8],
++                    int16_t lx, int16_t ly, int16_t rx, int16_t ry)
++{
++    pthread_mutex_lock(&s_pad_lock);
++    s_pad.wButtons = buttons;
++    if (analog)
++        memcpy(s_pad.bAnalogButtons, analog, sizeof s_pad.bAnalogButtons);
++    s_pad.sThumbLX = lx;
++    s_pad.sThumbLY = ly;
++    s_pad.sThumbRX = rx;
++    s_pad.sThumbRY = ry;
++    s_pad_present = 1;
++    s_pad_packet++;
++    pthread_mutex_unlock(&s_pad_lock);
++}
++
++void player_pad_clear(void)
++{
++    pthread_mutex_lock(&s_pad_lock);
++    memset(&s_pad, 0, sizeof s_pad);
++    s_pad_present = 0;
++    pthread_mutex_unlock(&s_pad_lock);
++}
++
++int player_pad_present(void)
++{
++    int present;
++    pthread_mutex_lock(&s_pad_lock);
++    present = s_pad_present;
++    pthread_mutex_unlock(&s_pad_lock);
++    return present;
++}
++
++static int pad_stick_mag_sq(int16_t x, int16_t y)
++{
++    int ix = (int)x, iy = (int)y;
++    return ix * ix + iy * iy;
++}
++
++/* Merge do estado injetado em *state, no lugar (regras do input_map:
++ * botoes OR, analogico fica com o maior valor, um stick fica com o
++ * stick inteiro mais defletido). Sobe dwPacketNumber quando algo foi
++ * contribuido, para um titulo que observa bordas ver o press. */
++static void player_pad_merge(XBOX_INPUT_STATE *state)
++{
++    XBOX_GAMEPAD snap;
++    int present, contributed = 0;
++
++    if (!state)
++        return;
++    pthread_mutex_lock(&s_pad_lock);
++    snap = s_pad;
++    present = s_pad_present;
++    pthread_mutex_unlock(&s_pad_lock);
++    if (!present)
++        return;
++
++    if (snap.wButtons) {
++        state->Gamepad.wButtons |= snap.wButtons;
++        contributed = 1;
++    }
++    for (int i = 0; i < 8; i++) {
++        if (snap.bAnalogButtons[i] > state->Gamepad.bAnalogButtons[i]) {
++            state->Gamepad.bAnalogButtons[i] = snap.bAnalogButtons[i];
++            contributed = 1;
++        }
++    }
++    if (pad_stick_mag_sq(snap.sThumbLX, snap.sThumbLY) >
++        pad_stick_mag_sq(state->Gamepad.sThumbLX, state->Gamepad.sThumbLY)) {
++        state->Gamepad.sThumbLX = snap.sThumbLX;
++        state->Gamepad.sThumbLY = snap.sThumbLY;
++        contributed = 1;
++    }
++    if (pad_stick_mag_sq(snap.sThumbRX, snap.sThumbRY) >
++        pad_stick_mag_sq(state->Gamepad.sThumbRX, state->Gamepad.sThumbRY)) {
++        state->Gamepad.sThumbRX = snap.sThumbRX;
++        state->Gamepad.sThumbRY = snap.sThumbRY;
++        contributed = 1;
++    }
++    if (contributed)
++        state->dwPacketNumber = ++s_pad_packet;
++}
 +
 +void xbox_InputSetMainPump(int on) { (void)on; }
 +int xbox_InputAnyOpen(void) { return 0; }
@@ -672,8 +766,10 @@ index 5175387..790fd24 100644
 +            memset(pState, 0, sizeof(*pState));
 +            pState->dwPacketNumber = ++g_android_packet[dwPort];
 +        }
-+        /* Sem provedor de pad do app: um pad ausente fica NOT_CONNECTED. */
-+        if (kb)
++        player_pad_merge(pState);
++        /* Um pad presente responde mesmo em repouso; um pad ausente
++         * continua NOT_CONNECTED, exatamente como antes desta mudanca. */
++        if (kb || player_pad_present())
 +            return ERROR_SUCCESS;
 +        return ERROR_DEVICE_NOT_CONNECTED;
 +    }
