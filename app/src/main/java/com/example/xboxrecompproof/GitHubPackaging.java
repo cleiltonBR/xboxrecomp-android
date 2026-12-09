@@ -12,6 +12,7 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -19,6 +20,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.zip.GZIPOutputStream;
 
 /**
  * Empacotamento via GitHub Actions (passo 6, alternativa B).
@@ -31,12 +33,14 @@ import java.util.Arrays;
  *      criptografia (EncryptedSharedPreferences). O token nunca vai para
  *      log nem para tela.
  *   2. "Enviar para empacotar" sobe os 3 arquivos do C gerado para
- *      games/<slug>/ na branch main (recompiled.c + recomp_dispatch.c +
- *      recomp_functions.h; API de conteudo, cria ou atualiza com o sha
- *      atual quando ja existe).
+ *      games/<slug>/ na branch main (recompiled.c.gz — o C compactado
+ *      com gzip, porque o .c cru em base64 passa do limite da API —
+ *      + recomp_dispatch.c + recomp_functions.h; API de conteudo, cria
+ *      ou atualiza com o sha atual quando ja existe).
  *   3. Dispara o workflow android-package-game.yml via workflow_dispatch
- *      (POST .../dispatches, 204 esperado). O workflow le o C da branch
- *      e monta o jogo; o app mostra o link das Actions para acompanhar.
+ *      (POST .../dispatches, 204 esperado). O workflow descompacta o
+ *      .gz antes do build e monta o jogo; o app mostra o link das
+ *      Actions para acompanhar.
  *
  * Sem token configurado, ou se o workflow ainda nao existir no repo
  * (ele e criado via navegador pelo passo 6 - o App nao tem permissao
@@ -108,12 +112,28 @@ public class GitHubPackaging {
         // O link precisa dos 3 arquivos: o C, a tabela de dispatch
         // (recomp_lookup) e o header com as declaracoes. Todos vivem no
         // mesmo diretorio do C gerado.
+        //
+        // O C vai compactado com gzip: o .c cru do MOH tem ~71 MB, e o
+        // base64 dele (~95 MB) e rejeitado pela Contents API com 422
+        // "file is too large to be processed". C gerado e texto muito
+        // repetitivo e comprime para poucos MB — o .gz em base64 cabe
+        // no limite da API. O workflow descompacta antes do build.
         int total = 3;
         int done = 0;
-        note(progress, "A enviar recompiled.c ("
-                + (cFile.length() / 1024) + " KB) para o GitHub...");
-        putFile(ctx, token, "games/" + slug + "/recompiled.c", cFile, slug);
-        note(progress, "recompiled.c enviado (" + (++done) + "/" + total
+        note(progress, "A compactar recompiled.c ("
+                + (cFile.length() / 1024) + " KB) para enviar...");
+        File gzFile = gzipFile(ctx, cFile);
+        try {
+            note(progress, "A enviar recompiled.c.gz ("
+                    + (gzFile.length() / 1024) + " KB) para o GitHub...");
+            putFile(ctx, token, "games/" + slug + "/recompiled.c.gz",
+                    gzFile, slug);
+        } finally {
+            // O .gz e temporario (vive no cache do app); o .c original
+            // continua salvo no aparelho.
+            gzFile.delete();
+        }
+        note(progress, "recompiled.c.gz enviado (" + (++done) + "/" + total
                 + ").");
         File dir = cFile.getParentFile();
         for (String extra : new String[]{"recomp_dispatch.c",
@@ -146,6 +166,24 @@ public class GitHubPackaging {
         if (progress != null) {
             progress.onProgress(msg);
         }
+    }
+
+    /** Compacta um arquivo com gzip, por streaming (sem carregar o
+     * arquivo na memoria — o mesmo padrao do upload: blocos de 64 KB).
+     * O .gz e criado no cache do app e quem chama apaga depois do
+     * upload; o arquivo original nao e tocado. */
+    private static File gzipFile(Context ctx, File src) throws Exception {
+        File gz = new File(ctx.getCacheDir(), "recompiled.c.gz");
+        try (FileInputStream in = new FileInputStream(src);
+             GZIPOutputStream gzOut = new GZIPOutputStream(
+                     new FileOutputStream(gz))) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                gzOut.write(buf, 0, n);
+            }
+        }
+        return gz;
     }
 
     /** Cria ou atualiza um arquivo no repo via API de conteudo.
@@ -199,9 +237,10 @@ public class GitHubPackaging {
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setRequestMethod("PUT");
         conn.setConnectTimeout(30000);
-        // Upload grande (o C do MOH tem ~95 MB em base64) pode demorar
-        // minutos numa rede movel; o timeout de leitura so conta depois
-        // que o envio termina e a resposta comeca a chegar.
+        // Upload grande pode demorar minutos numa rede movel; o timeout
+        // de leitura so conta depois que o envio termina e a resposta
+        // comeca a chegar. (O C do MOH agora vai como .gz de poucos MB,
+        // mas o envio continua por streaming como antes.)
         conn.setReadTimeout(300000);
         conn.setRequestProperty("Authorization", "Bearer " + token);
         conn.setRequestProperty("Accept", "application/vnd.github+json");
