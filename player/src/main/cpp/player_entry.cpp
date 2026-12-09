@@ -904,7 +904,20 @@ static void initializeRuntimeLocked() {
     // RECOMP_KEBUGCHECK_HALT tem default 1 no proprio runtime (patch
     // 7a); RECOMP_FILE_CASE_INSENSITIVE nao e preciso (o 0.19.0 ja tem
     // fold_case em kernel_path.c).
+    // RECOMP_EXT_VMA=1 (7d-8, mesmo que o port do MOH — ADR 0003):
+    // reserva a janela inteira de 4 GB do guest como PROT_NONE e
+    // recorta as janelas de endereco fixo de dentro dela. Sem isso, o
+    // span cobre so RAM + espelhos (1856 MB) e a janela contigua de
+    // 64 MB em 0x80000000 cai no host base+2 GB, onde o loader ja
+    // colocou o APK e as libs Adreno — MapViewOfFileEx/VirtualAlloc
+    // falham com erro 8 (MAP_FIXED_NOREPLACE) e o jogo morre no
+    // primeiro toque em 0x80010000 (log da run #9, 20:47 -03). Com a
+    // reserva, a janela contigua, NV2A, MCPX, flash, kernel e tiled
+    // sao recortados do span e mapeiam. guest_vmem continua
+    // desligado sem o switch no ambiente (o handover so acontece
+    // quando ext_vma_span() retorna nao-zero).
     static const char* const kRuntimeDefaults[][2] = {
+        {"RECOMP_EXT_VMA", "1"},
         {"RECOMP_PB_EXEC", "1"},
         {"RECOMP_VBLANK", "paced"},
         {"RECOMP_AC97_READY", "1"},
