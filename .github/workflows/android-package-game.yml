@@ -9,7 +9,7 @@ name: Package game (XboxRecomp)
 # workflow_dispatch (POST .../actions/workflows/android-package-game.yml/dispatches, 204).
 # Tambem pode ser disparado a mao na aba Actions, informando o slug.
 #
-# O QUE ESTE WORKFLOW FAZ (v1):
+# O QUE ESTE WORKFLOW FAZ (v2, 7d-2):
 #   1. Le o C gerado de games/<slug>/ (recompiled.c.gz, descompactado
 #      para recompiled.c antes do build; o recompiled.c simples continua
 #      aceito, para compatibilidade).
@@ -26,13 +26,21 @@ name: Package game (XboxRecomp)
 #      definidos, unico indefinido nao-sistema e memfd_create (weak,
 #      residuo conhecido do passo 2).
 #   4. Publica o artefato game-<slug>-native (libgame.so + C gerado + log).
+#   5. (7d-2) Monta o APK do jogo com Gradle (:player:assembleDebug):
+#      copia a libgame.so para player/src/main/jniLibs/arm64-v8a/ (o
+#      AGP empacota jniLibs no APK; o jogador faz dlopen("libgame.so")
+#      e nao precisa do slug para carregar) e escreve
+#      player/src/main/assets/game.json com o slug (o jogador le dai
+#      e o mostra no status). Um APK por jogo: applicationId
+#      com.example.xboxrecompplayer.<slug-sanitizado> (o slug cru tem
+#      '-' e pode comecar com digito — invalidos em applicationId) e
+#      rotulo do launcher com o slug. Assinatura: a mesma keystore de
+#      debug fixa do tool app (app/debug.keystore.b64, decodificada em
+#      player/build.gradle), para as builds instalarem por cima.
+#      Publica o artefato game-<slug>-apk (player-debug.apk).
 #
-# O QUE ESTE WORKFLOW NAO FAZ (v1, de proposito): montar o APK do jogo.
-# O APK precisa do app jogador (Activity + EGL + JNI + entrada de toque/
-# gamepad + audio) — o scaffold dele nao existe ainda; e o passo 7. Sem
-# ele nao ha o que empacotar: um APK sem Activity nao abre jogo nenhum.
-# Quando o scaffold existir, este workflow ganha o passo Gradle que
-# empacota libgame.so nele e publica o APK.
+# O QUE ESTE WORKFLOW NAO FAZ (de proposito): GameService (7d-3),
+# polling/download no tool app (7e), Vulkan/Turnip.
 #
 # NOTA: recomp_lookup_manual vem de um stub gerado aqui (retorna NULL).
 # O arquivo manual de cada jogo (template recomp_manual.c) o substitui
@@ -213,4 +221,71 @@ jobs:
         with:
           name: game-${{ inputs.game }}-native
           path: ${{ runner.temp }}/game-out/
+          if-no-files-found: error
+
+      # --- 7d-2: APK do jogo (Gradle, modulo :player) ---
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare game APK inputs (libgame.so + game.json)
+        run: |
+          set -euo pipefail
+          SLUG="${{ inputs.game }}"
+          OUT="${{ runner.temp }}/game-out"
+          test -f "$OUT/libgame.so" || { echo "Falta $OUT/libgame.so"; exit 1; }
+          # applicationId: cada segmento [a-zA-Z][a-zA-Z0-9_]*. O slug
+          # cru tem '-' (ex.: default-20261209-135220) e pode comecar com
+          # digito — ambos invalidos. Sanitiza: qualquer sequencia de
+          # nao-alfanumerico vira um '_', aparas as bordas, prefixo 'g_'
+          # se comecar com digito. O slug CRU segue no game.json e no
+          # rotulo; so o applicationId usa a versao sanitizada.
+          SUFFIX="$(printf '%s' "$SLUG" | tr -cs 'a-zA-Z0-9' '_' | sed -e 's/^_*//' -e 's/_*$//')"
+          case "$SUFFIX" in
+            [0-9]*) SUFFIX="g_$SUFFIX" ;;
+          esac
+          [ -n "$SUFFIX" ] || { echo "slug invalido para applicationId: '$SLUG'"; exit 1; }
+          APP_ID="com.example.xboxrecompplayer.$SUFFIX"
+          echo "APP_ID=$APP_ID" >> "$GITHUB_ENV"
+          echo "GAME_SLUG=$SLUG" >> "$GITHUB_ENV"
+          # libgame.so no APK: o AGP empacota src/main/jniLibs/<abi>/*.so
+          # em lib/<abi>/ — sem mudar o CMake do jogador (que so compila
+          # a libplayer.so) e sem recompilar o C gerado no Gradle.
+          mkdir -p player/src/main/jniLibs/arm64-v8a
+          cp "$OUT/libgame.so" player/src/main/jniLibs/arm64-v8a/libgame.so
+          file player/src/main/jniLibs/arm64-v8a/libgame.so
+          # game.json: identidade do jogo dentro do APK. O jogador le o
+          # slug dai (GameActivity.readGameSlug) e o mostra no status; o
+          # carregamento nao depende dele (dlopen("libgame.so")).
+          mkdir -p player/src/main/assets
+          LIBGAME_SHA="$(sha256sum "$OUT/libgame.so" | awk '{print $1}')"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cat > player/src/main/assets/game.json <<EOF
+          {
+            "slug": "$SLUG",
+            "applicationId": "$APP_ID",
+            "libgameSha256": "$LIBGAME_SHA",
+            "builtAt": "$BUILT_AT",
+            "workflowRun": "${{ github.run_id }}"
+          }
+          EOF
+          cat player/src/main/assets/game.json
+          ls -l player/src/main/jniLibs/arm64-v8a/ player/src/main/assets/
+
+      - name: Build game APK (:player:assembleDebug)
+        run: |
+          set -euo pipefail
+          # Rotulo do launcher: "XboxRecomp <slug>" (o slug sozinho seria
+          # so o id tecnico, ex. default-20261209-135220).
+          gradle --no-daemon :player:assembleDebug \
+            "-PgameApplicationId=$APP_ID" \
+            "-PgameLabel=XboxRecomp $GAME_SLUG"
+          ls -l player/build/outputs/apk/debug/player-debug.apk
+
+      - name: Upload game APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: game-${{ inputs.game }}-apk
+          path: player/build/outputs/apk/debug/player-debug.apk
           if-no-files-found: error
