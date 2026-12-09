@@ -37,4 +37,9 @@ chaquopy {
 }
 
 dependencies {
+    // FileProvider (partilha do C gerado) e EncryptedSharedPreferences
+    // (token do GitHub guardado com criptografia).
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'androidx.activity:activity:1.9.2'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
 }

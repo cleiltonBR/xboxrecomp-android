@@ -27,7 +27,18 @@ O que a tela do app mostra ao abrir (`proof.check()`):
 
 ## Estado
 
-- Passo 5: build da prova no GitHub Actions + teste no aparelho.
-- Depois: ponte completa do pipeline (`xbe_parser` → `disasm` → `recomp` num
-  XBE escolhido pelo usuário) + workflow de empacotamento
-  "recebe C gerado → APK".
+- Passo 5: build da prova no GitHub Actions + teste no aparelho (passou).
+- Passo 6: o app virou a ferramenta — ponte completa do pipeline
+  (`recomp_bridge.py`: `xbe_parser` → `disasm` → `recomp` num XBE
+  escolhido pelo usuário via SAF, sem comando manual). A tela mostra o
+  resumo (funções, falhas, linhas, SHA-256 do C) e oferece salvar o C
+  gerado (SAF), partilhar (FileProvider) e "Enviar para empacotar"
+  (sobe o C para `games/<slug>/` e dispara o workflow de empacotamento
+  nas Actions; o token do GitHub fica guardado com criptografia).
+  O botão "Executar prova" continua rodando o `proof.check()` do passo 5.
+- Empacotamento: `packaging-workflow/android-package-game.yml` (ainda não
+  no repositório — arquivo de workflow, criado via navegador) compila o
+  runtime com o NDK, linka o C gerado em `libgame.so` e publica o
+  artefato `game-<slug>-native`. O APK do jogo depende do app jogador
+  (passo 7) e ainda não é montado. Os patches Android do runtime
+  (passos 1–3) estão em `runtime-patches/android-0.19.0.patch`.
