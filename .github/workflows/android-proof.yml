@@ -7,7 +7,7 @@ name: Android proof build (Chaquopy)
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/game-folder-picker]
     paths:
       - "app/**"
       - "player/**"
