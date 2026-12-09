@@ -27,6 +27,7 @@ public class MainActivity extends Activity {
     private TextView tv;
     private ProgressBar progress;
     private Button retry;
+    private volatile boolean done = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -63,9 +64,20 @@ public class MainActivity extends Activity {
     }
 
     private void runProof() {
+        done = false;
         retry.setVisibility(View.GONE);
         progress.setVisibility(View.VISIBLE);
         tv.setText("A executar prova Python...\n(primeira vez pode demorar: o Python e extraido na primeira abertura)");
+        // Vigia: se apos 45 s nada voltou, o arranque do Python esta
+        // bloqueado (nao e so lentidao — o usuario ja aguardou 60+ s com a
+        // tela em branco). Mostra isso na tela e libera o botao de retry,
+        // para o bloqueio ficar visivel sem precisar de ADB/logcat.
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+            if (!done) {
+                tv.append("\n\nAinda a executar apos 45 s — o arranque do Python parece bloqueado neste aparelho.");
+                retry.setVisibility(View.VISIBLE);
+            }
+        }, 45000);
         new Thread(() -> {
             String result;
             try {
@@ -85,6 +97,7 @@ public class MainActivity extends Activity {
             writeLogFile(result);
             String r = result;
             runOnUiThread(() -> {
+                done = true;
                 progress.setVisibility(View.GONE);
                 tv.setText(r);
                 retry.setVisibility(View.VISIBLE);
