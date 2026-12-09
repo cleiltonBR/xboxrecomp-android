@@ -64,3 +64,14 @@ O que a tela do app mostra ao abrir (`proof.check()`):
   sem APK do jogo (7d). O workflow `android-proof.yml` atual só compila
   `:app` — o `:player` só entra no CI quando o workflow for estendido
   (7d). Detalhes em `PASSO7-7C-RESULTADO.md` (fora do repositório).
+- Passo 7d-1: runtime patch v2 — correções genéricas de boot portadas
+  do port MOH (rounds 44/48: longjmp guard com cópia limpa de regs e
+  recusa de buf lixo; round 5: guarda do `RtlLeaveCriticalSection`;
+  round 34: emulação do load de -1 como 0 no JNI), heartbeat a cada 2 s
+  e maps summary no boot, utilitário GOT-hook (`player_install_got_hook`,
+  sem chamadores). Não portado: fallback do longjmp para slot vivo
+  (rounds 50/53 — take nunca provado no aparelho), emulação typename
+  (round 52 — específica do MOH), reentry de CS (rounds 6/7 — não se
+  aplica ao 0.19.0), `RECOMP_XMM_BIN`/`RECOMP_REGS_CACHE`/
+  `RECOMP_FLUSH_AHEAD`. Detalhes em `PASSO7-7D-1-RESULTADO.md`
+  (fora do repositório).

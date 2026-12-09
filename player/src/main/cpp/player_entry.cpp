@@ -33,6 +33,12 @@
 // O handler MMIO nao inclui a emulacao do read -1 (round 34 do MOH):
 // ela precisa de mmio_decode_a64.h, que so existe com o fonte do
 // runtime (workflow 7d) -- diferido para o patch v2 (ver relatorio).
+// 7d-1: incluída — o header foi vendado em player/src/main/cpp/
+// (mmio_decode_a64.h, byte a byte igual ao do 0.19.0, autocontido:
+// só <stdint.h>/<ucontext.h>/<asm/sigcontext.h>) e o handler emula
+// o load de -1 como 0 antes de xbox_PosixMmioFault. O heartbeat
+// (7d-1) e o maps summary vivem aqui; o GOT-hook utilitário
+// (player_install_got_hook) também, sem chamadores nesta fase.
 
 #include <jni.h>
 #include <android/native_window.h>
@@ -48,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <fstream>
 #include <mutex>
@@ -55,7 +62,12 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <sys/mman.h>
 #include <sys/stat.h>
+
+// 7d-1: decoder A64 do runtime, vendado (ver mmio_decode_a64.h).
+// Só é ativo em __aarch64__; nas outras arquiteturas o header é vazio.
+#include "mmio_decode_a64.h"
 
 // ---------------------------------------------------------------------------
 // Log
@@ -343,7 +355,93 @@ static void fatalSignalHandler(int sig, siginfo_t* info, void* /*ctx*/) {
     raise(sig);
 }
 
+// 7d-1 (MOH round 34, portado): emulação do load de -1.
+//
+// Um LOAD do jogo a partir do VA guest 0xFFFFFFFF atravessa o topo
+// do espaço de 4 GB: o byte 0xFFFFFFFF é o último mapeado e a falta
+// é reportada no primeiro byte não-mapeado (base+0x100000000).
+// Nenhum acesso legítimo do jogo faz isso — só um ponteiro
+// envenenado com -1. O handler, ANTES de entregar a falta ao
+// xbox_PosixMmioFault, testa: fault exatamente em base+0x100000000,
+// instrução é LOAD (nunca store; FP/SIMD recusado), e emula o load
+// como 0 com o próprio decodificador A64 do runtime
+// (mmio_emulate_a64, vendado acima), que resolve o registrador
+// destino e o avanço do pc. Chaveado por RECOMP_NEG1_READ_ZERO
+// (default 1; =0 volta a crashar). O contador é publicado pelo
+// heartbeat; o handler NÃO loga (appendPlayerLog abre arquivo e não
+// é async-signal-safe). O switch é cacheado na instalação do
+// handler: getenv não é seguro em handler de sinal.
+//
+// NÃO portado da mesma família: a emulação typename da round 52 do
+// MOH (moh_typename_read_emulated) — instância específica do MOH
+// (tabela luaT_typenames 0x34B1A0, tags Lua 0..8), sem endereço
+// genérico por jogo, e nunca exercida no aparelho (zero [TYPENAME]
+// no log da build 52).
+static volatile sig_atomic_t g_neg1_reads_emulated = 0;
+static int g_neg1_read_zero_enabled = -1;  /* -1 = não inicializado, default on */
+
+static void player_neg1_read_zero_init(void)
+{
+    if (g_neg1_read_zero_enabled < 0) {
+        const char* v = getenv("RECOMP_NEG1_READ_ZERO");
+        g_neg1_read_zero_enabled = (v && *v && atoi(v) == 0) ? 0 : 1;
+    }
+}
+
+static bool player_neg1_read_zero_enabled(void)
+{
+    /* Signal-safe: leitura simples do cache. Cache não inicializado
+     * (-1) lê como habilitado (o default). */
+    return g_neg1_read_zero_enabled != 0;
+}
+
+static uint64_t neg1_read_zero(void*, uint32_t, int) { return 0; }
+static void neg1_write_never(void*, uint32_t, uint64_t, int) {}
+
+static bool player_neg1_read_emulated(void* rawContext, uintptr_t fault)
+{
+    if (!player_neg1_read_zero_enabled())
+        return false;
+    if (!g_rt.get_memory_offset)
+        return false;
+    const uintptr_t base = (uintptr_t)g_rt.get_memory_offset();
+    if (base == 0 || fault < base)
+        return false;
+    if ((uint64_t)fault - (uint64_t)base != 0x100000000ull)
+        return false;
+    ucontext_t* uc = static_cast<ucontext_t*>(rawContext);
+    if (!uc)
+        return false;
+    /* A instrução tem de ser um LOAD (nunca emular um store).
+     * Single load/store-register (op 7): opc 1/2/3 são loads, opc 0
+     * é store. Par (op 5): L==1 é load pair. FP/SIMD (V==1) é
+     * recusado. Espelha a classificação do decoder, mas só filtra
+     * a direção; a emulação em si é do decoder. */
+    const uint32_t insn = *(const uint32_t*)(uintptr_t)uc->uc_mcontext.pc;
+    const uint32_t op = (insn >> 27) & 7u;
+    const uint32_t isV = (insn >> 26) & 1u;
+    bool isLoad = false;
+    if (op == 7u && !isV) {
+        const uint32_t opc = (insn >> 22) & 3u;
+        isLoad = (opc == 1u || opc == 2u || opc == 3u);
+    } else if (op == 5u && !isV) {
+        const uint32_t mode = (insn >> 23) & 7u;
+        const uint32_t isL = (insn >> 22) & 1u;
+        isLoad = (mode >= 1u && mode <= 3u && isL == 1u);
+    }
+    if (!isLoad)
+        return false;
+    if (!mmio_emulate_a64(uc, 0, nullptr, neg1_read_zero, neg1_write_never))
+        return false;
+    ++g_neg1_reads_emulated;
+    return true;
+}
+
 static void mmioFaultHandler(int sig, siginfo_t* info, void* rawContext) {
+    if (info && sig == SIGSEGV &&
+        (info->si_code == SEGV_MAPERR || info->si_code == SEGV_ACCERR) &&
+        player_neg1_read_emulated(rawContext, (uintptr_t)info->si_addr))
+        return;
     if (info && g_rt.posix_mmio_fault &&
         g_rt.posix_mmio_fault(rawContext, (uintptr_t)info->si_addr))
         return;
@@ -351,6 +449,7 @@ static void mmioFaultHandler(int sig, siginfo_t* info, void* rawContext) {
 }
 
 static void installMmioFaultHandler() {
+    player_neg1_read_zero_init();  /* 7d-1: cache do switch antes de qualquer falta */
     struct sigaction action{};
     action.sa_sigaction = mmioFaultHandler;
     sigfillset(&action.sa_mask);
@@ -359,7 +458,7 @@ static void installMmioFaultHandler() {
     sigaction(SIGBUS, &action, nullptr);
     appendPlayerLog(
         "Runtime: POSIX MMIO fault handler installed "
-        "(APU/AC97/OHCI via xbox_PosixMmioFault)");
+        "(APU/AC97/OHCI via xbox_PosixMmioFault; -1 read emulated, 7d-1)");
 }
 #else
 static void installMmioFaultHandler() {
@@ -367,6 +466,327 @@ static void installMmioFaultHandler() {
         "Runtime: MMIO fault handler skipped (not AArch64)");
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// GOT-hook (utilitário, 7d-1) — SEM chamadores nesta fase
+// ---------------------------------------------------------------------------
+// Portado de moh_install_got_hook (MOH): dado um símbolo, resolve-o
+// por dlsym(RTLD_DEFAULT), localiza o ELF que o contém por dladdr,
+// percorre PT_DYNAMIC (DT_SYMTAB/DT_STRTAB/DT_JMPREL/DT_PLTRELSZ/
+// DT_PLTREL), acha o R_AARCH64_JUMP_SLOT do símbolo e reescreve o
+// slot GOT com o hook, devolvendo o endereço original. Nenhum
+// endereço de jogo nele — os chamadores é que seriam específicos.
+// Existe para os futuros manual files por jogo (7d-2 em diante); um
+// utilitário sem chamador não muda comportamento e não pode quebrar
+// o boot. A validação real é o primeiro manual file que o usar.
+// [[maybe_unused]]: sem chamadores nesta fase; sem ele, -Wall
+// reclamaria de função estática não usada.
+[[maybe_unused]] static void* player_install_got_hook(const char* tag, const char* symbol,
+                                     uintptr_t hookAddr)
+{
+    dlerror();
+    void* real = dlsym(RTLD_DEFAULT, symbol);
+    if (!real) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: dlsym(%s) failed",
+                 tag, symbol);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    Dl_info info{};
+    if (!dladdr(real, &info) || !info.dli_fbase) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: dladdr failed", tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const uintptr_t base = (uintptr_t)info.dli_fbase;
+    const Elf64_Ehdr* ehdr =
+        reinterpret_cast<const Elf64_Ehdr*>(base);
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
+        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_DATA] != ELFDATA2LSB) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: not a 64-bit LE ELF",
+                 tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const Elf64_Phdr* phdrs =
+        reinterpret_cast<const Elf64_Phdr*>(base + ehdr->e_phoff);
+    const Elf64_Phdr* dynPh = nullptr;
+    const Elf64_Phdr* firstLoad = nullptr;
+    for (int i = 0; i < ehdr->e_phnum; ++i) {
+        if (phdrs[i].p_type == PT_LOAD && !firstLoad)
+            firstLoad = &phdrs[i];
+        if (phdrs[i].p_type == PT_DYNAMIC) dynPh = &phdrs[i];
+    }
+    if (!dynPh || !firstLoad || firstLoad->p_vaddr != 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: no PT_DYNAMIC or"
+                 " first LOAD vaddr != 0",
+                 tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const Elf64_Dyn* dyn =
+        reinterpret_cast<const Elf64_Dyn*>(base + dynPh->p_vaddr);
+    uintptr_t symtab = 0, strtab = 0, jmprel = 0, pltrelsz = 0,
+              pltrel = 0;
+    for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
+        switch (d->d_tag) {
+            case DT_SYMTAB: symtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_STRTAB: strtab = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_JMPREL: jmprel = (uintptr_t)d->d_un.d_ptr; break;
+            case DT_PLTRELSZ:
+                pltrelsz = (uintptr_t)d->d_un.d_val; break;
+            case DT_PLTREL: pltrel = (uintptr_t)d->d_un.d_val; break;
+            default: break;
+        }
+    }
+    if (!symtab || !strtab || !jmprel || !pltrelsz ||
+        pltrel != DT_RELA) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: missing"
+                 " DT_JMPREL/DT_SYMTAB/DT_STRTAB or PLTREL != RELA",
+                 tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const Elf64_Sym* syms =
+        reinterpret_cast<const Elf64_Sym*>(base + symtab);
+    const char* strs = reinterpret_cast<const char*>(base + strtab);
+    const Elf64_Rela* rels =
+        reinterpret_cast<const Elf64_Rela*>(base + jmprel);
+    const size_t nrel = pltrelsz / sizeof(Elf64_Rela);
+    uintptr_t gotSlot = 0;
+    for (size_t i = 0; i < nrel; ++i) {
+        if (ELF64_R_TYPE(rels[i].r_info) != R_AARCH64_JUMP_SLOT)
+            continue;
+        const uint32_t si = ELF64_R_SYM(rels[i].r_info);
+        if (strcmp(strs + syms[si].st_name, symbol) == 0) {
+            gotSlot = base + rels[i].r_offset;
+            break;
+        }
+    }
+    if (!gotSlot) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: no JUMP_SLOT for %s",
+                 tag, symbol);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const uintptr_t oldVal =
+        *reinterpret_cast<volatile uintptr_t*>(gotSlot);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed: bad page size", tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    const uintptr_t ps = (uintptr_t)pageSize;
+    const uintptr_t firstPage = gotSlot & ~(ps - 1);
+    const uintptr_t lastPage =
+        (gotSlot + sizeof(uintptr_t) - 1) & ~(ps - 1);
+    bool needMprotect = true;
+    int origProt = PROT_READ;
+    {
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps) {
+            char mline[512];
+            while (fgets(mline, sizeof(mline), maps)) {
+                unsigned long lo = 0, hi = 0;
+                char perms[8] = {0};
+                if (sscanf(mline, "%lx-%lx %7s", &lo, &hi,
+                           perms) == 3 &&
+                    gotSlot >= (uintptr_t)lo &&
+                    gotSlot < (uintptr_t)hi) {
+                    needMprotect = (strchr(perms, 'w') == nullptr);
+                    origProt = 0;
+                    if (strchr(perms, 'r')) origProt |= PROT_READ;
+                    if (strchr(perms, 'w')) origProt |= PROT_WRITE;
+                    if (strchr(perms, 'x')) origProt |= PROT_EXEC;
+                    break;
+                }
+            }
+            fclose(maps);
+        }
+    }
+    uintptr_t changedUpTo = firstPage;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= lastPage; p += ps) {
+            if (mprotect(reinterpret_cast<void*>(p), ps,
+                         PROT_READ | PROT_WRITE) != 0) {
+                for (uintptr_t q = firstPage; q < p; q += ps)
+                    (void)mprotect(reinterpret_cast<void*>(q), ps,
+                                   origProt);
+                char line[192];
+                snprintf(line, sizeof(line),
+                         "[%s] entry hook NOT installed:"
+                         " mprotect RW failed",
+                         tag);
+                appendPlayerLog(line);
+                return nullptr;
+            }
+            changedUpTo = p;
+        }
+    }
+    *reinterpret_cast<volatile uintptr_t*>(gotSlot) = hookAddr;
+    if (needMprotect) {
+        for (uintptr_t p = firstPage; p <= changedUpTo; p += ps)
+            (void)mprotect(reinterpret_cast<void*>(p), ps, origProt);
+    }
+    if (*reinterpret_cast<volatile uintptr_t*>(gotSlot) != hookAddr) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "[%s] entry hook NOT installed:"
+                 " GOT write did not stick",
+                 tag);
+        appendPlayerLog(line);
+        return nullptr;
+    }
+    char line[256];
+    snprintf(line, sizeof(line),
+             "[%s] entry hook installed: GOT slot 0x%08lX"
+             " (was 0x%016lX) -> wrapper 0x%016lX",
+             tag, (unsigned long)(gotSlot - base),
+             (unsigned long)oldVal, (unsigned long)hookAddr);
+    appendPlayerLog(line);
+    return real;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnósticos de boot (7d-1): heartbeat + maps summary
+// ---------------------------------------------------------------------------
+// O heartbeat do MOH faz muito mais do que diagnosticar (reparos
+// 26E380/string-table, heap audit) — tudo específico do MOH e fora
+// desta fase. O heartbeat do jogador loga a cada 2 s só o que o
+// jogador já vê: stage, runtime_stage, frames, áudio (7c) e o
+// contador NEG1. Sem tocar no TLS do jogo (decisão da 7a).
+//
+// DECISÃO (ponto em aberto do relatório de análise, resolvido aqui):
+// os acessórios de diagnóstico no runtime (recomp_diag_icall_count /
+// last_icall / esp) NÃO entram no patch v2. Uma função que lesse o
+// TLS a partir da thread do heartbeat leria o TLS DA PRÓPRIA thread
+// do heartbeat (zeros), não o da thread do jogo — o watchdog do
+// 0.19.0 só funciona porque a thread do jogo entrega os endereços
+// das suas células TLS (s_watchdog_esp/s_watchdog_regs). E o
+// watchdog NÃO é um substituto: xbox_WatchdogStart não tem nenhum
+// chamador no 0.19.0, e o thread dele é um tripwire one-shot —
+// dorme N segundos, despeja o estado e chama _exit(3). Setar um
+// default de RECOMP_WATCHDOG_SECS no jogador mataria um jogo saudável
+// após N segundos. O equivalente correto (a thread do jogo registrar
+// as células TLS para leitura externa) é mais invasivo do que esta
+// fase justifica; fica para uma fase futura, se um log pedir icall/esp.
+// O heartbeat fica com o estado visível do jogador; o watchdog segue
+// opt-in por env, sem default.
+//
+// O maps summary é genérico e pequeno: uma vez no boot, lista as
+// regiões libgame/libplayer + base.apk/libEGL/libGLESv2 e o total
+// mapeado — prova que a libgame carregou e onde ela caiu.
+static std::atomic<bool> g_heartbeat_running{false};
+static std::thread g_heartbeat_thread;
+static bool g_heartbeat_started = false;  // sob g_game_dir_mutex
+
+static void formatAudioInfo(char* out, size_t n)
+{
+    if (!g_apu_state_instance) {
+        snprintf(out, n, "audio=not started");
+    } else if (g_rt.xa2_is_active && g_rt.xa2_samples_played &&
+               g_rt.xa2_underruns) {
+        snprintf(out, n,
+                 "audio=%s played=%llu frames underruns=%u",
+                 g_rt.xa2_is_active() ? "active" : "INACTIVE",
+                 (unsigned long long)g_rt.xa2_samples_played(),
+                 g_rt.xa2_underruns());
+    } else {
+        snprintf(out, n, "audio=unknown (old libgame.so)");
+    }
+}
+
+static void heartbeatThreadMain()
+{
+    while (g_heartbeat_running.load()) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (!g_heartbeat_running.load()) break;
+        char audio_info[160];
+        formatAudioInfo(audio_info, sizeof(audio_info));
+        char line[320];
+        snprintf(line, sizeof(line),
+                 "[HB] t=+%.1fs stage=%d runtime_stage=%d render_frames=%llu "
+                 "%s neg1_emulated=%d",
+                 bootElapsedMs() / 1000.0,
+                 g_stage.load(), g_runtime_stage.load(), g_frames.load(),
+                 audio_info, (int)g_neg1_reads_emulated);
+        appendPlayerLog(line);
+    }
+}
+
+static void startHeartbeat()
+{
+    if (g_heartbeat_started) return;
+    g_heartbeat_running.store(true);
+    g_heartbeat_thread = std::thread(heartbeatThreadMain);
+    g_heartbeat_started = true;
+}
+
+static void stopHeartbeat()
+{
+    if (!g_heartbeat_started) return;
+    g_heartbeat_running.store(false);
+    if (g_heartbeat_thread.joinable()) g_heartbeat_thread.join();
+    g_heartbeat_started = false;
+}
+
+static void appendMapsSummary()
+{
+    FILE* maps = fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    char mline[1024];
+    unsigned long long total = 0;
+    int mappings = 0;
+    int shown = 0;
+    appendPlayerLog("[MAPS] process mappings (libgame/libplayer + apk/EGL/GLES):");
+    while (fgets(mline, sizeof(mline), maps)) {
+        unsigned long lo = 0, hi = 0;
+        char perms[8] = {0};
+        unsigned long offset = 0;
+        char dev[16] = {0};
+        unsigned long inode = 0;
+        char path[512] = {0};
+        const int n = sscanf(mline, "%lx-%lx %7s %lx %15s %lu %511[^\n]",
+                             &lo, &hi, perms, &offset, dev, &inode, path);
+        if (n < 6) continue;
+        mappings++;
+        total += (unsigned long long)(hi - lo);
+        if (n < 7) continue;
+        if (strstr(path, "libgame") || strstr(path, "libplayer") ||
+            strstr(path, "base.apk") || strstr(path, "libEGL") ||
+            strstr(path, "libGLESv2")) {
+            if (shown < 20) {
+                shown++;
+                char line[1024];
+                snprintf(line, sizeof(line), "[MAPS] %lx-%lx %s %s",
+                         lo, hi, perms, path);
+                appendPlayerLog(line);
+            }
+        }
+    }
+    fclose(maps);
+    char line[192];
+    snprintf(line, sizeof(line),
+             "[MAPS] total: %d mappings, %llu KiB",
+             mappings, total / 1024ull);
+    appendPlayerLog(line);
+}
 
 // ---------------------------------------------------------------------------
 // XBE: leitura e decodificacao do entry point / kernel thunk
@@ -439,6 +859,8 @@ static void inspectXbeLocked() {
 
 static void shutdownRuntimeLocked() {
     appendPlayerLog("Runtime: shutdown requested");
+    // 7d-1: para o heartbeat antes de desmontar o runtime.
+    stopHeartbeat();
     if (!g_libgame_loaded) {
         appendPlayerLog("Runtime: nothing to shut down (libgame not loaded)");
         return;
@@ -500,6 +922,11 @@ static void initializeRuntimeLocked() {
         g_runtime_stage.store(-1);
         return;
     }
+    // 7d-1: heartbeat (a cada 2 s, estado visível do jogador) e maps
+    // summary (uma vez no boot). O heartbeat para no
+    // shutdownRuntimeLocked, em todos os caminhos de saída.
+    appendMapsSummary();
+    startHeartbeat();
     // O jogo precisa da surface ANTES de criar o device: entrega a
     // surface corrente agora que set_egl_surface existe (no primeiro
     // boot attachSurface ainda nao podia entregar).
@@ -946,20 +1373,9 @@ Java_com_example_xboxrecompplayer_GameActivity_nativeStatus(
     // underruns sobe quando o mixer passa fome. Sem APU iniciada, o
     // audio ainda nao existe; sem os simbolos, a libgame.so e anterior
     // a 7c. As leituras sao atomicas no runtime, seguras na UI thread.
+    // (7d-1: o mesmo formato vai para a linha do heartbeat.)
     char audio_info[160];
-    if (!g_apu_state_instance) {
-        snprintf(audio_info, sizeof(audio_info), "audio=not started");
-    } else if (g_rt.xa2_is_active && g_rt.xa2_samples_played &&
-               g_rt.xa2_underruns) {
-        snprintf(audio_info, sizeof(audio_info),
-                 "audio=%s played=%llu frames underruns=%u",
-                 g_rt.xa2_is_active() ? "active" : "INACTIVE",
-                 (unsigned long long)g_rt.xa2_samples_played(),
-                 g_rt.xa2_underruns());
-    } else {
-        snprintf(audio_info, sizeof(audio_info),
-                 "audio=unknown (old libgame.so)");
-    }
+    formatAudioInfo(audio_info, sizeof(audio_info));
     const bool xbeReady =
         !g_xbe_image.empty() && g_xbe_entry && g_xbe_kernel_thunk;
     snprintf(message, sizeof(message),

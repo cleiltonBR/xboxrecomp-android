@@ -43,6 +43,10 @@ import java.io.File;
  * Servico em primeiro plano (7d) ainda nao existe aqui. Audio
  * end-to-end (7c) existe: o JNI desliga a APU no shutdown, e o status
  * mostra o estado do AAudio (ativo, frames tocados, underruns).
+ *
+ * Diagnosticos (7d-1, patch v2): longjmp guard e CS Leave guard no
+ * runtime, emulacao do read -1 no JNI, heartbeat a cada 2 s e maps
+ * summary no boot, utilitario GOT-hook sem chamadores.
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 

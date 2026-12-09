@@ -1395,3 +1395,291 @@ index 2c61727..e4c886f 100644
      g_eax = 0;
  }
  
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 36739a1..f36a359 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -2081,6 +2081,14 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+ typedef struct {
+     uint32_t buf_va;
+     jmp_buf  native;
++    /* 7d-1 (MOH rounds 44/48, portado): clean copy of the callee-saved
++     * registers + esp as they were when this buffer was armed by
++     * setjmp. The guest CRT writes the same values into the buffer
++     * itself (buf+0x00 ebp, +0x04 ebx, +0x08 edi, +0x0C esi, +0x10
++     * esp), so on an intact buffer the two copies agree; the slot copy
++     * lives in host TLS, where the game's heap corruption cannot reach
++     * it. See recomp_guest_longjmp. */
++    uint32_t ebx, edi, esi, ebp, esp;
+ } recomp_jmp_slot;
+ 
+ static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
+@@ -2091,11 +2099,21 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
+     int i;
+ 
+     for (i = 0; i < s_jmp_used; i++)
+-        if (s_jmp[i].buf_va == buf_va)
++        if (s_jmp[i].buf_va == buf_va) {
++            /* The same buffer, re-armed: refresh the clean register
++             * copy -- the buffer is setjmp'd again at a new stack
++             * depth, and a later longjmp must restore THIS setjmp. */
++            s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
++            s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
++            s_jmp[i].esp = g_esp;
+             return &s_jmp[i].native;      /* the same buffer, re-armed */
++        }
+     if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
+         s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+     s_jmp[s_jmp_used].buf_va = buf_va;
++    s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
++    s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
++    s_jmp[s_jmp_used].esp = g_esp;
+     return &s_jmp[s_jmp_used++].native;
+ }
+ 
+@@ -2111,20 +2129,158 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
+         /* The callee-saved registers and the stack, exactly as the CRT's
+          * longjmp restores them: esp is the setjmp-time esp plus the return
+          * address that setjmp's own ret would have popped. */
+-        g_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
+-        g_edi = *(const uint32_t *)(mem + buf_va + 0x08);
+-        g_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
+-        g_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
+-
+-        /* ebp is a C local in every translated function, and a local modified
+-         * after setjmp is indeterminate once longjmp lands. Hand the resumed
+-         * frame its saved value back through the globals it already reads. */
+-        g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
+-        g_ebp     = g_seh_ebp;
++        uint32_t b_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
++        uint32_t b_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
++        uint32_t b_edi = *(const uint32_t *)(mem + buf_va + 0x08);
++        uint32_t b_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
++        uint32_t b_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
++
++        /* 7d-1 (MOH round 44, portado): validate the buffer against the
++         * setjmp-time slot copy and repair a corrupt one. The buffer's
++         * esp must equal the slot's setjmp-time esp minus 4 (the two
++         * pushes between arming and the CRT setjmp writing the
++         * buffer); the other regs must be identical (PUSH/CALL touch
++         * none of them). Tolerance 0x100 covers any off-by-a-push in
++         * that arithmetic; the observed MOH corruption differs by
++         * ~0x6E69xxxx. On mismatch, restore ALL FIVE regs from the
++         * slot (the true setjmp-time state) and log it. On an intact
++         * buffer this is byte-identical to the old code. Gated on
++         * RECOMP_LONGJMP_GUARD (default 1); =0 restores the old
++         * behavior exactly. The player dup2's stderr to
++         * player-runtime.log, so no log mirror is needed here (unlike
++         * the MOH round 46). */
++        int use_slot = 0;
++        {
++            const char *guard = getenv("RECOMP_LONGJMP_GUARD");
++            if (!guard || atoi(guard) != 0) {
++                int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
++                int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
++                int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
++                int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
++                int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
++                static volatile int s_lj_logged;
++                static volatile int s_lj_bad_logged;
++                if ((d_esp < -0x100 || d_esp > 0x100 ||
++                     d_ebp < -0x100 || d_ebp > 0x100 ||
++                     d_ebx < -0x100 || d_ebx > 0x100 ||
++                     d_edi < -0x100 || d_edi > 0x100 ||
++                     d_esi < -0x100 || d_esi > 0x100)) {
++                    use_slot = 1;
++                    if (s_lj_bad_logged < 40) {
++                        s_lj_bad_logged++;
++                        fprintf(stderr,
++                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
++                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs\n",
++                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
++                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
++                            s_jmp[i].edi, s_jmp[i].esi);
++                        fflush(stderr);
++                    }
++                } else if (s_lj_logged < 5) {
++                    s_lj_logged++;
++                    fprintf(stderr,
++                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
++                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
++                    fflush(stderr);
++                }
++            }
++        }
++        if (use_slot) {
++            g_ebx = s_jmp[i].ebx;
++            g_edi = s_jmp[i].edi;
++            g_esi = s_jmp[i].esi;
++            g_esp = s_jmp[i].esp - 4;
++            g_seh_ebp = s_jmp[i].ebp;
++            g_ebp     = g_seh_ebp;
++        } else {
++            g_ebx = b_ebx;
++            g_edi = b_edi;
++            g_esi = b_esi;
++            g_esp = b_esp;
++
++            /* ebp is a C local in every translated function, and a local modified
++             * after setjmp is indeterminate once longjmp lands. Hand the resumed
++             * frame its saved value back through the globals it already reads. */
++            g_seh_ebp = b_ebp;
++            g_ebp     = g_seh_ebp;
++        }
+ 
+         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
+         longjmp(s_jmp[i].native, value ? (int)value : 1);
+     }
++    /* 7d-1 (MOH round 48, portado): validate the no-slot fallback before
++     * handing the buf to the game's own longjmp. Returning 0 below makes
++     * the generated code call the game's longjmp, which restores
++     * esp/ebp/ebx/esi/edi from the buf and jumps to its saved return
++     * address -- with NO check that the buf is real.
++     *
++     * THE CHECK (same switch as round 44, RECOMP_LONGJMP_GUARD,
++     * default 1; =0 restores the old behavior exactly): a legitimate
++     * buf for these call sites lives on the guest stack -- so buf_va
++     * itself must be inside the main guest stack [XBOX_STACK_BASE,
++     * XBOX_STACK_BASE + XBOX_STACK_SIZE). Only then is the buf read at
++     * all (a buf outside mapped memory must never be dereferenced
++     * here). The buf's saved esp (buf+0x10) must be in the same stack
++     * range and its saved return address (buf+0x14) inside the title
++     * image [g_xbox_image_lo, g_xbox_image_hi). On failure the longjmp
++     * is REFUSED: return 1 ("handled") so the generated code skips the
++     * game's longjmp and the throw falls through to its panic path --
++     * the game's own "no handler" route, which ends in KeBugCheck
++     * instead of a wild jump. On success the old fallback runs, now
++     * with a validated buf. A legitimate buf armed on a worker thread
++     * would be refused and logged; the refusal line names the buf so
++     * the next log discriminates.
++     *
++     * NOT included: the MOH rounds 50/53 fallback to a live pcall
++     * slot. Its take was never proven on a device (the MOH round-50
++     * log only ever exercised the decline), and it carries
++     * game-specific parts (global jmp_buf exclusions, Lua status
++     * write). It stays deferred until the MOH proves a take on-device. */
++    {
++        const char *guard = getenv("RECOMP_LONGJMP_GUARD");
++        if (!guard || atoi(guard) != 0) {
++            const uint32_t stack_lo = XBOX_STACK_BASE;
++            const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
++            uint32_t b_esp = 0, b_eip = 0;
++            int readable = (buf_va >= stack_lo && buf_va < stack_hi);
++            int ok = 0;
++            if (readable) {
++                b_esp = *(const uint32_t *)(mem + buf_va + 0x10);
++                b_eip = *(const uint32_t *)(mem + buf_va + 0x14);
++                ok = (b_esp >= stack_lo && b_esp < stack_hi &&
++                      (g_xbox_image_hi == 0 ||
++                       (b_eip >= g_xbox_image_lo && b_eip < g_xbox_image_hi)));
++            }
++            if (!ok) {
++                static volatile int s_lj_refuse_logged;
++                if (s_lj_refuse_logged < 5) {
++                    s_lj_refuse_logged++;
++                    fprintf(stderr,
++                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp\n",
++                        buf_va, value, readable, b_esp, b_eip);
++                    fflush(stderr);
++                }
++                return 1;
++            }
++        }
++    }
++    /* The silent bypass, now logged (capped): the generated code calls
++     * the game's own longjmp when this function returns 0, and that
++     * path restores esp from buf+0x10 with NO validation and NO log
++     * line. With the guard on, the buf above was validated (stack range
++     * + saved esp/eip) before reaching this fallback, so the guest
++     * longjmp below only runs on a validated buf; with the guard off
++     * (=0) the old unvalidated behavior returns exactly. */
++    {
++        static volatile int s_lj_noslot_logged;
++        if (s_lj_noslot_logged < 5) {
++            s_lj_noslot_logged++;
++            fprintf(stderr,
++                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
++                buf_va, value);
++            fflush(stderr);
++        }
++    }
+     return 0;
+ }
+ 
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index 79a2715..88d5875 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -761,6 +761,32 @@ BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION Critical
+     return TRUE;
+ }
+ 
++/* 7d-1 (MOH round 5, portado): RECOMP_CS_GUARD (default 1, 0 disables).
++ * A Leave from a thread that is not the recorded owner is unbalanced:
++ * on the real Xbox kernel RtlLeaveCriticalSection does not validate
++ * the owner, but here the pthread unlock by a non-owner fails with
++ * EPERM while the old code had already cleared the slot owner -- so
++ * the mutex stayed locked with owner_tid=0 and nobody could name the
++ * holder. The guard skips the clear and the unlock for such a Leave
++ * and logs it, so the owner record survives and the culprit is
++ * visible; the owner thread's own later Leave still releases the lock.
++ * A Leave on a lock nobody holds is skipped the same way. Only the
++ * shadow branch needs this: the guest-struct branch above already
++ * ignores a non-owner Leave. The MOH rounds 6/7 re-entry fast path
++ * does NOT apply here: the 0.19.0 win32_compat creates the mutex
++ * always PTHREAD_MUTEX_RECURSIVE, so a re-entering owner TryEnter
++ * always succeeds, and win32_compat never writes cs->OwningThread,
++ * so the round-7 check would be dead code. */
++static int xbox_cs_leave_guard(void)
++{
++    static int guard = -1;
++    if (guard < 0) {
++        const char* v = getenv("RECOMP_CS_GUARD");
++        guard = (!v || strcmp(v, "0") != 0) ? 1 : 0;
++    }
++    return guard;
++}
++
+ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+ {
+     if (g_cs_single_mode == 2 && cs_guest_is_cs((const uint8_t*)CriticalSection)) {
+@@ -789,6 +815,39 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
+     {
+     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+     if (cs) {
++        if (xbox_cs_leave_guard()) {
++            XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
++            if (slot && slot->depth > 0 &&
++                (unsigned long)slot->owner_tid !=
++                    (unsigned long)GetCurrentThreadId()) {
++                static int unbalanced_logs = 0;
++                if (unbalanced_logs < 8) {
++                    unbalanced_logs++;
++                    fprintf(stderr, "  [CS] UNBALANCED LEAVE cs=0x%08X"
++                                    " caller=0x%08X owner_tid=%lu depth=%ld"
++                                    " -- skipped, lock stays with its owner\n",
++                            (uint32_t)((uintptr_t)CriticalSection
++                                     - (uintptr_t)g_xbox_mem_offset),
++                            g_xbox_kernel_caller,
++                            slot->owner_tid, slot->depth);
++                    fflush(stderr);
++                }
++                return;
++            }
++            if (slot && slot->depth <= 0) {
++                static int unheld_logs = 0;
++                if (unheld_logs < 8) {
++                    unheld_logs++;
++                    fprintf(stderr, "  [CS] LEAVE on unheld lock cs=0x%08X"
++                                    " caller=0x%08X -- skipped\n",
++                            (uint32_t)((uintptr_t)CriticalSection
++                                     - (uintptr_t)g_xbox_mem_offset),
++                            g_xbox_kernel_caller);
++                    fflush(stderr);
++                }
++                return;
++            }
++        }
+         InterlockedIncrement(&g_cs_leaves);
+         crt_lock_trace("drop", CriticalSection);
+         cs_watch("drop", CriticalSection);
