@@ -67,6 +67,13 @@ import java.util.concurrent.Executors;
  * jniLibs/arm64-v8a e escreve assets/game.json (slug, applicationId,
  * build); o jogador le o slug dai e o mostra no status. O carregamento
  * em si nao precisa do slug: o JNI faz dlopen("libgame.so").
+ *
+ * Status na tela (7d-6): o TextView de status tem cor de texto
+ * explicita (branco sobre preto) e quebra o nativeStatus() em linhas,
+ * com "Jogo:" e "Pasta:" no cabecalho; atualiza a cada 1 s, antes e
+ * durante o jogo. Sem a cor explicita, o tema claro deixava o texto
+ * invisivel sobre o fundo escuro — foi por isso que o teste da run #6
+ * nao mostrou nada ao apertar INICIAR JOGO.
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
@@ -122,8 +129,20 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         public void run() {
             try {
                 String s = nativeStatus();
-                status.setText(gameSlug != null ? "Jogo: " + gameSlug + "\n" + s : s);
-            } catch (Exception ignored) {
+                if (s == null || s.isEmpty()) {
+                    s = "Status indisponivel (nativeStatus vazio).";
+                } else {
+                    // O nativeStatus() vem numa linha so; quebra nos
+                    // separadores para caber na tela e ser legivel.
+                    s = s.replace("; ", ";\n").replace(". XBE ", ".\nXBE ");
+                }
+                String header = gameSlug != null ? "Jogo: " + gameSlug + "\n" : "";
+                String folder = "Pasta: "
+                        + (gameFolderReady ? "importada, pronta para iniciar"
+                                : "nao importada") + "\n";
+                status.setText(header + folder + s);
+            } catch (Throwable ignored) {
+                status.setText("Status indisponivel (erro ao ler nativeStatus).");
             }
             status.postDelayed(this, 1000);
         }
@@ -229,10 +248,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         status.setText(gameSlug != null
                 ? "XboxRecomp Player\n\nJogo: " + gameSlug
                 : "XboxRecomp Player\n\nNenhum jogo instalado.");
-        status.setTextSize(14f);
-        status.setGravity(Gravity.CENTER);
+        // 7d-6: cor de texto EXPLICITA (branco sobre preto) + texto
+        // alinhado a esquerda. Sem setTextColor, o tema claro do
+        // aparelho deixava o texto escuro sobre o fundo escuro —
+        // invisivel: no teste da run #6 o status nao aparecia mesmo
+        // com o polling de 1 s funcionando (a mensagem da pasta, com
+        // branco explicito, aparecia normalmente na mesma tela).
+        status.setTextSize(13f);
+        status.setTextColor(0xFFFFFFFF);
+        status.setGravity(Gravity.START | Gravity.TOP);
         status.setPadding(24, 16, 24, 16);
-        status.setBackgroundColor(0x99000000);
+        status.setBackgroundColor(0xCC000000);
         root.addView(status, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP));
