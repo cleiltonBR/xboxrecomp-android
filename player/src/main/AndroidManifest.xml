@@ -36,5 +36,18 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the user-started Xbox game running while the app is in the background so a long boot/test can finish without keeping the screen on" />
         </service>
+        <!-- Partilha de logs por ZIP (7d-7): o FileProvider expoe o ZIP
+             de cacheDir (cache-path) para o Intent de partilha. A
+             authority usa ${applicationId}: cada jogo tem seu proprio
+             applicationId (com.example.xboxrecompplayer.<slug>). -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

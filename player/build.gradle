@@ -82,4 +82,6 @@ android {
 }
 
 dependencies {
+    // FileProvider (7d-7, partilha de logs por ZIP) — mesma versao do tool app.
+    implementation 'androidx.core:core:1.13.1'
 }

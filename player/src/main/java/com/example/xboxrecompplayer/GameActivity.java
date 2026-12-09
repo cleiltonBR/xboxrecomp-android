@@ -24,11 +24,19 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+import androidx.core.content.FileProvider;
 
 /**
  * Jogador generico XboxRecomp (passo 7a + entrada 7b).
@@ -74,6 +82,15 @@ import java.util.concurrent.Executors;
  * durante o jogo. Sem a cor explicita, o tema claro deixava o texto
  * invisivel sobre o fundo escuro — foi por isso que o teste da run #6
  * nao mostrou nada ao apertar INICIAR JOGO.
+ *
+ * Partilha de logs por ZIP (7d-7): no teste da run #8 o app crashou ao
+ * tocar INICIAR JOGO — comportamento novo (antes, o status travava em
+ * runtime_stage=-1) e sem rastro na tela. O diagnostico depende do
+ * player-runtime.log, que fica em filesDir e nao sai do aparelho sem
+ * adb. O botao COMPARTILHAR LOGS (sempre visivel) cria um ZIP em
+ * cacheDir com o log + game.json + info.txt e partilha via
+ * FileProvider. Depois de um crash, o usuario reabre o app e partilha
+ * o log do crash.
  */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
@@ -93,11 +110,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private TextView folderStatus;
     private Button startButton;
     private Button chooseFolderButton;
+    private Button shareLogsButton;
     private boolean gameFolderReady = false;
     private static final int REQUEST_GAME_FOLDER = 4201;
     private static final String PREFS_GAME_FOLDER = "game_folder";
     private static final String PREF_TREE_URI = "tree_uri";
     private final ExecutorService folderExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService logExecutor = Executors.newSingleThreadExecutor();
     private String gameSlug; // slug do jogo em assets/game.json (7d-2); null no build local
     private TouchControls touchControls;
     private final PadState touchState = new PadState();
@@ -294,6 +313,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                     Toast.LENGTH_SHORT).show();
         });
         actions.addView(startButton);
+
+        // 7d-7: partilha de logs por ZIP — sempre visivel e sempre
+        // habilitado, mesmo antes de iniciar o jogo: o crash acontece
+        // no INICIAR JOGO, entao o botao precisa estar acessivel ao
+        // reabrir o app depois do crash.
+        shareLogsButton = new Button(this);
+        shareLogsButton.setText("COMPARTILHAR LOGS");
+        shareLogsButton.setOnClickListener(v -> shareLogs());
+        actions.addView(shareLogsButton);
         root.addView(actions, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
@@ -417,6 +445,105 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         file.delete();
     }
 
+    /** Partilha de logs por ZIP (7d-7). ZIP em cacheDir com
+     * player-runtime.log + game.json (se existir) + info.txt, partilhado
+     * via FileProvider. Roda em background; qualquer falha vira mensagem
+     * na tela — partilhar log nunca pode crashar o app. Sem log, mostra
+     * "Nenhum log encontrado" em vez de partilhar um ZIP vazio. */
+    private void shareLogs() {
+        folderStatus.setText("A preparar logs para partilhar...");
+        logExecutor.execute(() -> {
+            try {
+                File log = new File(getFilesDir(), "player-runtime.log");
+                if (!log.exists()) {
+                    runOnUiThread(() -> folderStatus.setText(
+                            "Nenhum log encontrado (player-runtime.log ausente)."));
+                    return;
+                }
+                String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+                        .format(new Date());
+                String base = "xboxrecomp-logs-"
+                        + (gameSlug != null ? gameSlug : "sem-jogo") + "-" + stamp;
+                File zip = new File(getCacheDir(), base + ".zip");
+                // Limpa ZIPs antigos para nao acumular em cacheDir.
+                File[] old = getCacheDir().listFiles();
+                if (old != null) {
+                    for (File f : old) {
+                        if (f.getName().startsWith("xboxrecomp-logs-")
+                                && !f.equals(zip)) f.delete();
+                    }
+                }
+                try (ZipOutputStream out = new ZipOutputStream(
+                        new FileOutputStream(zip))) {
+                    addFileToZip(out, log, "player-runtime.log");
+                    byte[] gameJson = readAssetBytes("game.json");
+                    if (gameJson != null) {
+                        out.putNextEntry(new ZipEntry("game.json"));
+                        out.write(gameJson);
+                        out.closeEntry();
+                    }
+                    byte[] info = buildInfoText().getBytes("UTF-8");
+                    out.putNextEntry(new ZipEntry("info.txt"));
+                    out.write(info);
+                    out.closeEntry();
+                }
+                Uri uri = FileProvider.getUriForFile(this,
+                        getPackageName() + ".fileprovider", zip);
+                Intent share = new Intent(Intent.ACTION_SEND);
+                share.setType("application/zip");
+                share.putExtra(Intent.EXTRA_STREAM, uri);
+                share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                runOnUiThread(() -> {
+                    folderStatus.setText("Logs prontos para partilhar.");
+                    startActivity(Intent.createChooser(share,
+                            "Partilhar logs do XboxRecomp"));
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> folderStatus.setText(
+                        "Falha ao preparar logs: " + t.getMessage()));
+            }
+        });
+    }
+
+    private static void addFileToZip(ZipOutputStream out, File file, String name)
+            throws IOException {
+        out.putNextEntry(new ZipEntry(name));
+        try (FileInputStream in = new FileInputStream(file)) {
+            byte[] buffer = new byte[65536];
+            int count;
+            while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
+        }
+        out.closeEntry();
+    }
+
+    private byte[] readAssetBytes(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String buildInfoText() {
+        String version = "desconhecida";
+        try {
+            version = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        return "slug: " + (gameSlug != null ? gameSlug : "sem jogo") + "\n"
+                + "applicationId: " + getPackageName() + "\n"
+                + "versao: " + version + "\n"
+                + "aparelho: " + android.os.Build.MODEL
+                + " (Android " + android.os.Build.VERSION.RELEASE + ")\n"
+                + "data: " + new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                        .format(new Date()) + "\n";
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -515,6 +642,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         nativeStop();
         stopBackgroundService();
         folderExecutor.shutdown();
+        logExecutor.shutdown();
         super.onDestroy();
     }
 }
