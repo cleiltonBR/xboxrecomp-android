@@ -923,7 +923,7 @@ index 84634eb..9fc3d29 100644
  
  if(MSVC)
 diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..92b1a3c 100644
+index 2c61727..7fc2c90 100644
 --- a/src/kernel/kernel_bridge.c
 +++ b/src/kernel/kernel_bridge.c
 @@ -377,6 +377,17 @@ static unsigned long long g_ordinal_calls[XBOX_KERNEL_THUNK_TABLE_SIZE];
@@ -944,7 +944,7 @@ index 2c61727..92b1a3c 100644
  /* How many kernel calls get logged before the log goes quiet.
   *
   * The cap keeps a title that makes thousands of calls from burying the
-@@ -2372,12 +2383,44 @@ static void bridge_KeDelayExecutionThread(void)
+@@ -2372,22 +2383,65 @@ static void bridge_KeDelayExecutionThread(void)
   * carried on into whatever the bug check was there to prevent, so the real
   * failure surfaced later somewhere unrelated. Report the code and stop
   * pretending the call succeeded.
@@ -972,8 +972,10 @@ index 2c61727..92b1a3c 100644
 +
  static void bridge_KeBugCheck(void)
  {
-     fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
-             STACK_ARG(0));
+-    fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
+-            STACK_ARG(0));
++    fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X (caller 0x%08X) ***\n",
++            STACK_ARG(0), g_xbox_kernel_caller);
      fflush(stderr);
 +#ifdef __ANDROID__
 +    {
@@ -989,9 +991,14 @@ index 2c61727..92b1a3c 100644
      g_eax = 0;
  }
  
-@@ -2388,6 +2431,17 @@ static void bridge_KeBugCheckEx(void)
+ static void bridge_KeBugCheckEx(void)
+ {
+     fprintf(stderr, "  [KERNEL] *** KeBugCheckEx: code=0x%08X "
+-            "(0x%08X, 0x%08X, 0x%08X, 0x%08X) ***\n",
++            "(0x%08X, 0x%08X, 0x%08X, 0x%08X) (caller 0x%08X) ***\n",
              STACK_ARG(0), STACK_ARG(1), STACK_ARG(2),
-             STACK_ARG(3), STACK_ARG(4));
+-            STACK_ARG(3), STACK_ARG(4));
++            STACK_ARG(3), STACK_ARG(4), g_xbox_kernel_caller);
      fflush(stderr);
 +#ifdef __ANDROID__
 +    {
@@ -1793,3 +1800,170 @@ index 0000000..d0e96dd
 +{
 +    return guest_main ? guest_main() : -1;
 +}
+diff --git a/templates/new-game/src/recomp_manual.c b/templates/new-game/src/recomp_manual.c
+index a8de77d..18f5cfe 100644
+--- a/templates/new-game/src/recomp_manual.c
++++ b/templates/new-game/src/recomp_manual.c
+@@ -112,10 +112,10 @@ recomp_func_t recomp_lookup_manual(uint32_t xbox_va)
+  * (the ICALL macro pops the dummy return address and continues).
+  * Focus on the ones that cause crashes or incorrect behavior.
+  */
+-void recomp_icall_fail_log(uint32_t va)
++void recomp_icall_fail_log(uint32_t va, uint32_t site)
+ {
+-    fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X (total calls: %llu)\n",
+-            va, (unsigned long long)g_icall_count);
++    fprintf(stderr, "[ICALL] Failed to resolve VA 0x%08X (site 0x%08X, total calls: %llu)\n",
++            va, site, (unsigned long long)g_icall_count);
+ 
+     /* Dump last 16 call targets from the ring buffer */
+     fprintf(stderr, "  Recent ICALL targets:\n");
+@@ -136,7 +136,7 @@ void recomp_icall_fail_log(uint32_t va)
+  * Rate-limited per address: a spin can produce millions of these, and the
+  * useful information is which addresses occur, not how often.
+  */
+-void recomp_icall_not_code_log(uint32_t va)
++void recomp_icall_not_code_log(uint32_t va, uint32_t site)
+ {
+     enum { SLOTS = 16 };
+     static uint32_t seen[SLOTS];
+@@ -166,9 +166,9 @@ void recomp_icall_not_code_log(uint32_t va)
+         if (n != 1)
+             return;
+     }
+-    fprintf(stderr, "[ICALL] target 0x%08X is not code -- skipped %llu time(s) "
++    fprintf(stderr, "[ICALL] target 0x%08X (site 0x%08X) is not code -- skipped %llu time(s) "
+                     "(null or wild function pointer, at call #%llu)\n",
+-            va, (unsigned long long)hits[i],
++            va, site, (unsigned long long)hits[i],
+             (unsigned long long)g_icall_count);
+     fflush(stderr);
+ }
+diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
+index d3433f0..77a7e7e 100644
+--- a/templates/runtime/recomp_types.h
++++ b/templates/runtime/recomp_types.h
+@@ -602,16 +602,20 @@ extern volatile uint64_t g_icall_count;
+ /**
+  * Called when an indirect call target cannot be resolved.
+  * Implement this in your game-specific code to log diagnostics.
+- * The va parameter is the Xbox VA that failed to resolve.
++ * The va parameter is the Xbox VA that failed to resolve; site is the
++ * guest address of the call instruction (0 when the macro has no site,
++ * e.g. RECOMP_ITAIL) -- it names the exact instruction that issued the
++ * call, which the target alone cannot.
+  */
+-void recomp_icall_fail_log(uint32_t va);
++void recomp_icall_fail_log(uint32_t va, uint32_t site);
+ 
+ /* Report an indirect call whose target is not code (a null or wild
+  * function pointer). Rate-limited per address by the implementation,
+  * because these usually arrive inside a loop -- which is exactly why
+  * they must be reported: silently skipping one turns a diagnosable null
+- * vtable call into an unexplained hang. */
+-void recomp_icall_not_code_log(uint32_t va);
++ * vtable call into an unexplained hang. `site` is the guest address of
++ * the call instruction (0 when the macro has no site). */
++void recomp_icall_not_code_log(uint32_t va, uint32_t site);
+ 
+ /* Indirect-branch target feedback. The ring buffer above is crash forensics --
+  * 16 entries, overwritten constantly. This is a durable, deduplicated record of
+@@ -1614,7 +1618,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     g_icall_count++; \
+     /* Skip garbage VAs outside code section + kernel thunk range */ \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+-        recomp_icall_not_code_log(_va); \
++        recomp_icall_not_code_log(_va, 0); \
+         g_esp += 4; eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+@@ -1623,7 +1627,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va, 0); g_esp += 4; eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1640,7 +1644,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+-        recomp_icall_not_code_log(_va); \
++        recomp_icall_not_code_log(_va, 0); \
+         g_esp = (saved_esp); eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+@@ -1649,7 +1653,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
++           recomp_icall_fail_log(_va, 0); g_esp = (saved_esp); eax = 0; } \
+ } while(0)
+ 
+ /* Caller cleanup: a failed call pops only its return address. */
+@@ -1660,7 +1664,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+-        recomp_icall_not_code_log(_va); \
++        recomp_icall_not_code_log(_va, 0); \
+         g_esp += 4; eax = 0; break; \
+     } \
+     recomp_func_t _fn = recomp_lookup_manual(_va); \
+@@ -1669,7 +1673,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va, 0); g_esp += 4; eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1686,7 +1690,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+-        recomp_icall_not_code_log(_va); \
++        recomp_icall_not_code_log(_va, site); \
+         g_esp = (saved_esp); eax = 0; break; \
+     } \
+     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
+@@ -1696,7 +1700,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
++           recomp_icall_fail_log(_va, site); g_esp = (saved_esp); eax = 0; } \
+ } while(0)
+ 
+ /* Caller cleanup: a failed call pops only its return address. */
+@@ -1707,7 +1711,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     g_icall_trace_idx++; \
+     g_icall_count++; \
+     if (!RECOMP_ICALL_IS_CODE(_va)) { \
+-        recomp_icall_not_code_log(_va); \
++        recomp_icall_not_code_log(_va, site); \
+         g_esp += 4; eax = 0; break; \
+     } \
+     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
+@@ -1717,7 +1721,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
++           recomp_icall_fail_log(_va, site); g_esp += 4; eax = 0; } \
+ } while(0)
+ 
+ /**
+@@ -1735,7 +1739,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
+     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
+                RECOMP_ABI_CALL(_va, _fn); } \
+     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
+-           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
++           recomp_icall_fail_log(_va, 0); g_esp += 4; g_eax = 0; } \
+ } while(0)
+ 
+ /* ================================================================
