@@ -174,6 +174,12 @@ typedef void (*apu_shutdown_fn)(void* apu_state);
 typedef int (*xa2_active_fn)(void);
 typedef unsigned (*xa2_underruns_fn)(void);
 typedef uint64_t (*xa2_played_fn)(void);
+// Stall diagnostics (7d-9), todos opcionais como o audio: uma libgame.so
+// empacotada antes da 7d-9 nao os exporta e o jogo roda igual, so sem os
+// contadores no heartbeat/status. g_d3d8_presents e dado (contador de
+// dev_Present no runtime); xbox_kernel_call_count e funcao; os tres
+// g_xbox_last_wait_* sao dados do registrador da ultima espera.
+typedef long long (*kernel_call_count_fn)(void);
 
 struct RuntimeApi {
     memory_layout_init_fn memory_layout_init = nullptr;
@@ -201,6 +207,12 @@ struct RuntimeApi {
     xa2_active_fn xa2_is_active = nullptr;
     xa2_underruns_fn xa2_underruns = nullptr;
     xa2_played_fn xa2_samples_played = nullptr;
+    // Stall diagnostics (7d-9), opcionais como o audio.
+    volatile unsigned long long* d3d8_presents_ptr = nullptr;
+    kernel_call_count_fn kernel_call_count = nullptr;
+    volatile uint32_t* last_wait_handle_ptr = nullptr;
+    volatile uint64_t* last_wait_start_ms_ptr = nullptr;
+    volatile uint64_t* last_wait_end_ms_ptr = nullptr;
 };
 
 static void* g_libgame_handle = nullptr;
@@ -326,6 +338,35 @@ static bool resolve_runtime(void) {
     } else {
         appendPlayerLog("Runtime: audio API not in libgame.so "
                         "(packaging build before 7c); no APU shutdown, no audio status");
+    }
+    // Stall diagnostics (7d-9): contadores do runtime, todos opcionais.
+    // Uma libgame.so anterior a 7d-9 nao os exporta; o jogo roda igual,
+    // so sem presents/kcalls/wait no heartbeat e no status.
+    dlerror();
+    g_rt.d3d8_presents_ptr = reinterpret_cast<volatile unsigned long long*>(
+        dlsym(g_libgame_handle, "g_d3d8_presents"));
+    dlerror();
+    g_rt.kernel_call_count = reinterpret_cast<kernel_call_count_fn>(
+        dlsym(g_libgame_handle, "xbox_kernel_call_count"));
+    dlerror();
+    g_rt.last_wait_handle_ptr = reinterpret_cast<volatile uint32_t*>(
+        dlsym(g_libgame_handle, "g_xbox_last_wait_handle"));
+    dlerror();
+    g_rt.last_wait_start_ms_ptr = reinterpret_cast<volatile uint64_t*>(
+        dlsym(g_libgame_handle, "g_xbox_last_wait_start_ms"));
+    dlerror();
+    g_rt.last_wait_end_ms_ptr = reinterpret_cast<volatile uint64_t*>(
+        dlsym(g_libgame_handle, "g_xbox_last_wait_end_ms"));
+    if (g_rt.d3d8_presents_ptr && g_rt.kernel_call_count &&
+        g_rt.last_wait_handle_ptr && g_rt.last_wait_start_ms_ptr &&
+        g_rt.last_wait_end_ms_ptr) {
+        appendPlayerLog("Runtime: stall diagnostics resolved "
+                        "(g_d3d8_presents, xbox_kernel_call_count, "
+                        "g_xbox_last_wait_*)");
+    } else {
+        appendPlayerLog("Runtime: stall diagnostics not in libgame.so "
+                        "(packaging build before 7d-9); no presents/kcalls/wait "
+                        "in heartbeat");
     }
     g_libgame_loaded = true;
     appendPlayerLog("Runtime: libgame.so loaded, all entry points resolved");
@@ -712,6 +753,51 @@ static void formatAudioInfo(char* out, size_t n)
     }
 }
 
+// 7d-9: ms desde o boot no relogio monotonico. steady_clock e
+// CLOCK_MONOTONIC no Android/Linux: mesma epoca dos GetTickCount64() do
+// runtime, entao a idade da espera e comparavel com o registrador.
+static long long monotonicNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// 7d-9: diagnostico de stall para o heartbeat e o status na tela.
+// presents = frames que o jogo apresentou via dev_Present (0 = o jogo nunca
+// chegou ao loop de frames); kcalls = chamadas de kernel despachadas pelo
+// thunk (parado = nenhuma thread do jogo esta falando com o kernel);
+// wait = a ultima espera entrada ainda sem retorno ("0xHANDLE:Ns" — uma
+// thread do jogo esta parada dentro dela). Leituras sao diagnosticas; um
+// valor rasgado por corrida nao muda a conclusao (congelado ou nao).
+static void formatStallInfo(char* out, size_t n)
+{
+    unsigned long long presents = 0;
+    long long kcalls = -1;
+    if (g_rt.d3d8_presents_ptr)
+        presents = *g_rt.d3d8_presents_ptr;
+    if (g_rt.kernel_call_count)
+        kcalls = g_rt.kernel_call_count();
+    if (!g_rt.d3d8_presents_ptr && !g_rt.kernel_call_count) {
+        snprintf(out, n, "presents=? kcalls=?");
+        return;
+    }
+    if (g_rt.last_wait_handle_ptr && g_rt.last_wait_start_ms_ptr &&
+        g_rt.last_wait_end_ms_ptr) {
+        uint32_t h = *g_rt.last_wait_handle_ptr;
+        uint64_t start = *g_rt.last_wait_start_ms_ptr;
+        uint64_t end = *g_rt.last_wait_end_ms_ptr;
+        if (h && start && end < start) {
+            long long age_ms = monotonicNowMs() - (long long)start;
+            if (age_ms < 0) age_ms = 0;
+            snprintf(out, n, "presents=%llu kcalls=%lld wait=0x%08X:%llds",
+                     presents, kcalls, h, age_ms / 1000);
+            return;
+        }
+    }
+    snprintf(out, n, "presents=%llu kcalls=%lld", presents, kcalls);
+}
+
 static void heartbeatThreadMain()
 {
     while (g_heartbeat_running.load()) {
@@ -719,13 +805,15 @@ static void heartbeatThreadMain()
         if (!g_heartbeat_running.load()) break;
         char audio_info[160];
         formatAudioInfo(audio_info, sizeof(audio_info));
-        char line[320];
+        char stall_info[160];
+        formatStallInfo(stall_info, sizeof(stall_info));
+        char line[480];
         snprintf(line, sizeof(line),
                  "[HB] t=+%.1fs stage=%d runtime_stage=%d render_frames=%llu "
-                 "%s neg1_emulated=%d",
+                 "%s %s neg1_emulated=%d",
                  bootElapsedMs() / 1000.0,
                  g_stage.load(), g_runtime_stage.load(), g_frames.load(),
-                 audio_info, (int)g_neg1_reads_emulated);
+                 audio_info, stall_info, (int)g_neg1_reads_emulated);
         appendPlayerLog(line);
     }
 }
@@ -1389,17 +1477,20 @@ Java_com_example_xboxrecompplayer_GameActivity_nativeStatus(
     // (7d-1: o mesmo formato vai para a linha do heartbeat.)
     char audio_info[160];
     formatAudioInfo(audio_info, sizeof(audio_info));
+    char stall_info[160];
+    formatStallInfo(stall_info, sizeof(stall_info));
     const bool xbeReady =
         !g_xbe_image.empty() && g_xbe_entry && g_xbe_kernel_thunk;
     snprintf(message, sizeof(message),
              "stage=%d render_frames=%llu error=0x%08X libgame=%s. XBE %s "
-             "(%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). %s",
+             "(%zu bytes); %s; entry=0x%08X thunk=0x%08X; runtime_stage=%d (%s). %s %s",
              g_stage.load(), g_frames.load(),
              static_cast<unsigned int>(g_error.load()),
              g_libgame_loaded ? "loaded" : "not loaded",
              xbeReady ? "imported" : "not imported", g_xbe_bytes_cached,
              g_xbe_validation_cached, g_xbe_entry_cached, g_xbe_thunk_cached,
-             g_runtime_stage.load(), g_runtime_status.c_str(), audio_info);
+             g_runtime_stage.load(), g_runtime_status.c_str(), audio_info,
+             stall_info);
     return env->NewStringUTF(message);
 }
 

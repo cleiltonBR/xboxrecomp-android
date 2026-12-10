@@ -407,7 +407,7 @@ index bb42c28..3ee2049 100644
      add_library(xbox_d3d8 STATIC
          d3d8_gl.c
 diff --git a/src/d3d/d3d8_gl.c b/src/d3d/d3d8_gl.c
-index 00473ca..bf30625 100644
+index 00473ca..f1e7c7a 100644
 --- a/src/d3d/d3d8_gl.c
 +++ b/src/d3d/d3d8_gl.c
 @@ -24,13 +24,26 @@
@@ -437,7 +437,7 @@ index 00473ca..bf30625 100644
  
  #ifndef D3D_OK
  #define D3D_OK ((HRESULT)0)
-@@ -47,19 +60,29 @@
+@@ -47,19 +60,36 @@
  
  /* Window title for the SDL window, configurable per title via
   * xbox_D3D8SetWindowTitle(). Default is a generic name. */
@@ -448,6 +448,13 @@ index 00473ca..bf30625 100644
 +static EGLSurface g_android_surface = EGL_NO_SURFACE;
 +
 +#endif
++
++/* 7d-9: stall diagnostics — count of dev_Present calls, exported for the
++ * player heartbeat (dlsym, optional like xa2_*). The player's own
++ * render_frames counts its idle clear/swap loop and freezes once entry()
++ * blocks the render thread, so it never measured game frames; this does.
++ * Zero while the game runs means the title never reached its frame loop. */
++volatile unsigned long long g_d3d8_presents = 0;
  
 +#ifndef __ANDROID__
  void xbox_D3D8SetWindowTitle(const char *title)
@@ -467,7 +474,7 @@ index 00473ca..bf30625 100644
      int              backbuf_w;
      int              backbuf_h;
  
-@@ -103,6 +126,109 @@ typedef struct {
+@@ -103,6 +133,109 @@ typedef struct {
  
  static D3DGL g;
  
@@ -577,7 +584,7 @@ index 00473ca..bf30625 100644
  /* ======================================================================== */
  /* Tiny helpers                                                             */
  /* ======================================================================== */
-@@ -174,7 +300,12 @@ static GLenum gl_cmp(DWORD f)
+@@ -174,7 +307,12 @@ static GLenum gl_cmp(DWORD f)
  /* ======================================================================== */
  
  static const char *VS_SRC =
@@ -590,7 +597,7 @@ index 00473ca..bf30625 100644
      "layout(location=0) in vec4 a_pos;\n"
      "layout(location=1) in vec4 a_color;\n"
      "layout(location=2) in vec2 a_uv;\n"
-@@ -195,7 +326,12 @@ static const char *VS_SRC =
+@@ -195,7 +333,12 @@ static const char *VS_SRC =
      "}\n";
  
  static const char *FS_SRC =
@@ -603,7 +610,7 @@ index 00473ca..bf30625 100644
      "in  vec4 v_color;\n"
      "in  vec2 v_uv;\n"
      "uniform int       u_use_tex;\n"
-@@ -267,6 +403,11 @@ static void init_gl_pipeline(void)
+@@ -267,6 +410,11 @@ static void init_gl_pipeline(void)
      g.u_use_tex   = glGetUniformLocation(g.prog, "u_use_tex");
      g.u_use_xform = glGetUniformLocation(g.prog, "u_use_xform");
      g.u_tex0      = glGetUniformLocation(g.prog, "u_tex0");
@@ -615,7 +622,7 @@ index 00473ca..bf30625 100644
  }
  
  /* ======================================================================== */
-@@ -474,10 +615,31 @@ static HRESULT __stdcall tex_UnlockRect(IDirect3DTexture8 *self, UINT lvl)
+@@ -474,10 +622,31 @@ static HRESULT __stdcall tex_UnlockRect(IDirect3DTexture8 *self, UINT lvl)
      GLTexture *t=(GLTexture*)self; (void)lvl;
      if (t->dirty && t->gl_tex) {
          glBindTexture(GL_TEXTURE_2D, t->gl_tex);
@@ -648,10 +655,11 @@ index 00473ca..bf30625 100644
          t->dirty = FALSE;
      }
      return D3D_OK;
-@@ -548,6 +710,12 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
+@@ -548,6 +717,13 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
                                       HWND hwnd, void *dirty)
  {
      (void)s;(void)src;(void)dst;(void)hwnd;(void)dirty;
++    __atomic_add_fetch(&g_d3d8_presents, 1, __ATOMIC_RELAXED);  /* 7d-9 */
 +#ifdef __ANDROID__
 +    android_screenfx_draw();
 +    if (g_android_display != EGL_NO_DISPLAY &&
@@ -661,7 +669,7 @@ index 00473ca..bf30625 100644
      SDL_GL_SwapWindow(g.window);
      /* Pump events so the window stays responsive. Quit closes the window
       * but leaves the process running until the game's loop notices. */
-@@ -557,6 +725,7 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
+@@ -557,6 +733,7 @@ static HRESULT __stdcall dev_Present(IDirect3DDevice8 *s, const RECT *src, const
              fprintf(stderr, "[d3d8_gl] window close requested\n");
          }
      }
@@ -669,7 +677,7 @@ index 00473ca..bf30625 100644
      return D3D_OK;
  }
  
-@@ -722,7 +891,11 @@ static void update_mvp(DWORD fvf)
+@@ -722,7 +899,11 @@ static void update_mvp(DWORD fvf)
      mat4_mul(&wv, &g.m_world, &g.m_view);
      mat4_mul(&mvp, &wv, &g.m_proj);
      /* GL is column-major; D3D MATRIX is row-major. Tell GL to transpose. */
@@ -681,7 +689,7 @@ index 00473ca..bf30625 100644
      glUniform1i(g.u_use_xform, d3d8_fvf_transformed(fvf) ? 0 : 1);
  }
  
-@@ -975,6 +1148,18 @@ static HRESULT __stdcall d3d_CreateDevice(IDirect3D8 *s, UINT adapter, DWORD dev
+@@ -975,6 +1156,18 @@ static HRESULT __stdcall d3d_CreateDevice(IDirect3D8 *s, UINT adapter, DWORD dev
      (void)s; (void)adapter; (void)devtype; (void)hwnd; (void)flags;
      if (!pp || !pPP) return D3DERR_INVALIDCALL;
  
@@ -700,7 +708,7 @@ index 00473ca..bf30625 100644
      /* Initialise SDL video + GL 3.3 core context. Default SIGINT/SIGTERM
       * stay: SDL's own handlers only post an SDL_QUIT. */
      SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
-@@ -1009,6 +1194,7 @@ static HRESULT __stdcall d3d_CreateDevice(IDirect3D8 *s, UINT adapter, DWORD dev
+@@ -1009,6 +1202,7 @@ static HRESULT __stdcall d3d_CreateDevice(IDirect3D8 *s, UINT adapter, DWORD dev
      }
      SDL_GL_MakeCurrent(g.window, g.glctx);
      SDL_GL_SetSwapInterval(1);
@@ -725,7 +733,7 @@ index ae6228d..6f21be4 100644
      target_sources(xbox_input PRIVATE mkb_input.c)
      # mingw-w64's libxinput.a imports XINPUT1_3.dll, the DirectX June 2010
 diff --git a/src/input/xinput_device.c b/src/input/xinput_device.c
-index 5175387..790fd24 100644
+index 5175387..b444ea2 100644
 --- a/src/input/xinput_device.c
 +++ b/src/input/xinput_device.c
 @@ -171,6 +171,162 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
@@ -914,6 +922,463 @@ index 84634eb..9fc3d29 100644
  endif()
  
  if(MSVC)
+diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
+index 2c61727..92b1a3c 100644
+--- a/src/kernel/kernel_bridge.c
++++ b/src/kernel/kernel_bridge.c
+@@ -377,6 +377,17 @@ static unsigned long long g_ordinal_calls[XBOX_KERNEL_THUNK_TABLE_SIZE];
+  * lines through the shared stderr lock -- the frame rate fell to ~1 FPS. */
+ static long long g_kernel_call_count = 0;
+ 
++/* 7d-9: stall diagnostics — total thunk-dispatched kernel calls. The player
++ * heartbeat reads it via dlsym: advancing means the title is still talking
++ * to the kernel; frozen (with presents frozen) means every guest thread is
++ * parked outside kernel calls — in a wait, in Present, or spinning on a
++ * flag. The 2 s summary in the dispatch already proves this on the log;
++ * the counter makes it visible on screen without raising the log budget. */
++long long xbox_kernel_call_count(void)
++{
++    return __atomic_load_n(&g_kernel_call_count, __ATOMIC_RELAXED);
++}
++
+ /* How many kernel calls get logged before the log goes quiet.
+  *
+  * The cap keeps a title that makes thousands of calls from burying the
+@@ -2372,12 +2383,44 @@ static void bridge_KeDelayExecutionThread(void)
+  * carried on into whatever the bug check was there to prevent, so the real
+  * failure surfaced later somewhere unrelated. Report the code and stop
+  * pretending the call succeeded.
++ *
++ * Android (portado do port MOH, round 49): halt instead of returning. On a
++ * real Xbox KeBugCheck never returns (BSOD); the old bridge printed and
++ * returned 0, and the MOH log proves what that costs: after a longjmp
++ * refusal the game called KeBugCheck(0), the bridge returned 0, luaD_throw
++ * fell through its int3 padding and returned normally, and ~3600 icalls
++ * later the render thread's host stack overflowed (SIGSEGV). Gated on
++ * RECOMP_KEBUGCHECK_HALT (default 1; =0 restores print-and-return). The
++ * calling thread is parked with Sleep(INFINITE), so the process stays
++ * alive to share the log. Windows behavior is untouched (xbox_KeBugCheck
++ * there already exits the process).
++ * Diferenca para o MOH: sem moh_bridge_logf (o sink de log do app MOH);
++ * o jogador redireciona o stderr do processo para o arquivo de log, entao
++ * o fprintf acima ja chega ao log compartilhado.
+  */
++#ifdef __ANDROID__
++static void xboxrecomp_kebugcheck_halt(void)
++{
++    for (;;) Sleep(0xFFFFFFFFu); /* INFINITE */
++}
++#endif
++
+ static void bridge_KeBugCheck(void)
+ {
+     fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
+             STACK_ARG(0));
+     fflush(stderr);
++#ifdef __ANDROID__
++    {
++        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
++        if (!e || strcmp(e, "0") != 0) {
++            fprintf(stderr, "  [KERNEL] KeBugCheck halt: parking guest thread "
++                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
++            fflush(stderr);
++            xboxrecomp_kebugcheck_halt();
++        }
++    }
++#endif
+     g_eax = 0;
+ }
+ 
+@@ -2388,6 +2431,17 @@ static void bridge_KeBugCheckEx(void)
+             STACK_ARG(0), STACK_ARG(1), STACK_ARG(2),
+             STACK_ARG(3), STACK_ARG(4));
+     fflush(stderr);
++#ifdef __ANDROID__
++    {
++        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
++        if (!e || strcmp(e, "0") != 0) {
++            fprintf(stderr, "  [KERNEL] KeBugCheckEx halt: parking guest thread "
++                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
++            fflush(stderr);
++            xboxrecomp_kebugcheck_halt();
++        }
++    }
++#endif
+     g_eax = 0;
+ }
+ 
+diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
+index 79a2715..88d5875 100644
+--- a/src/kernel/kernel_rtl.c
++++ b/src/kernel/kernel_rtl.c
+@@ -761,6 +761,32 @@ BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION Critical
+     return TRUE;
+ }
+ 
++/* 7d-1 (MOH round 5, portado): RECOMP_CS_GUARD (default 1, 0 disables).
++ * A Leave from a thread that is not the recorded owner is unbalanced:
++ * on the real Xbox kernel RtlLeaveCriticalSection does not validate
++ * the owner, but here the pthread unlock by a non-owner fails with
++ * EPERM while the old code had already cleared the slot owner -- so
++ * the mutex stayed locked with owner_tid=0 and nobody could name the
++ * holder. The guard skips the clear and the unlock for such a Leave
++ * and logs it, so the owner record survives and the culprit is
++ * visible; the owner thread's own later Leave still releases the lock.
++ * A Leave on a lock nobody holds is skipped the same way. Only the
++ * shadow branch needs this: the guest-struct branch above already
++ * ignores a non-owner Leave. The MOH rounds 6/7 re-entry fast path
++ * does NOT apply here: the 0.19.0 win32_compat creates the mutex
++ * always PTHREAD_MUTEX_RECURSIVE, so a re-entering owner TryEnter
++ * always succeeds, and win32_compat never writes cs->OwningThread,
++ * so the round-7 check would be dead code. */
++static int xbox_cs_leave_guard(void)
++{
++    static int guard = -1;
++    if (guard < 0) {
++        const char* v = getenv("RECOMP_CS_GUARD");
++        guard = (!v || strcmp(v, "0") != 0) ? 1 : 0;
++    }
++    return guard;
++}
++
+ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
+ {
+     if (g_cs_single_mode == 2 && cs_guest_is_cs((const uint8_t*)CriticalSection)) {
+@@ -789,6 +815,39 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
+     {
+     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
+     if (cs) {
++        if (xbox_cs_leave_guard()) {
++            XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
++            if (slot && slot->depth > 0 &&
++                (unsigned long)slot->owner_tid !=
++                    (unsigned long)GetCurrentThreadId()) {
++                static int unbalanced_logs = 0;
++                if (unbalanced_logs < 8) {
++                    unbalanced_logs++;
++                    fprintf(stderr, "  [CS] UNBALANCED LEAVE cs=0x%08X"
++                                    " caller=0x%08X owner_tid=%lu depth=%ld"
++                                    " -- skipped, lock stays with its owner\n",
++                            (uint32_t)((uintptr_t)CriticalSection
++                                     - (uintptr_t)g_xbox_mem_offset),
++                            g_xbox_kernel_caller,
++                            slot->owner_tid, slot->depth);
++                    fflush(stderr);
++                }
++                return;
++            }
++            if (slot && slot->depth <= 0) {
++                static int unheld_logs = 0;
++                if (unheld_logs < 8) {
++                    unheld_logs++;
++                    fprintf(stderr, "  [CS] LEAVE on unheld lock cs=0x%08X"
++                                    " caller=0x%08X -- skipped\n",
++                            (uint32_t)((uintptr_t)CriticalSection
++                                     - (uintptr_t)g_xbox_mem_offset),
++                            g_xbox_kernel_caller);
++                    fflush(stderr);
++                }
++                return;
++            }
++        }
+         InterlockedIncrement(&g_cs_leaves);
+         crt_lock_trace("drop", CriticalSection);
+         cs_watch("drop", CriticalSection);
+diff --git a/src/kernel/kernel_sync.c b/src/kernel/kernel_sync.c
+index 2df1169..fefd0fd 100644
+--- a/src/kernel/kernel_sync.c
++++ b/src/kernel/kernel_sync.c
+@@ -19,6 +19,28 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++/* 7d-9: stall diagnostics — the most recent wait entered (any thread) and
++ * when it ended. The player reads these via dlsym: if the last wait started
++ * long ago and no end was recorded since, a guest thread is parked inside
++ * it. One slot is enough for the stuck case — a thread that keeps entering
++ * short waits also keeps the kernel-call counter moving, so a frozen counter
++ * plus an old open wait names the stall. Timestamps are GetTickCount64()
++ * (CLOCK_MONOTONIC ms), the same clock the player heartbeat uses. */
++volatile uint32_t g_xbox_last_wait_handle = 0;
++volatile uint64_t g_xbox_last_wait_start_ms = 0;
++volatile uint64_t g_xbox_last_wait_end_ms = 0;
++
++static void last_wait_enter(HANDLE h)
++{
++    g_xbox_last_wait_handle = (uint32_t)(uintptr_t)h;
++    g_xbox_last_wait_start_ms = GetTickCount64();
++}
++
++static void last_wait_leave(void)
++{
++    g_xbox_last_wait_end_ms = GetTickCount64();
++}
++
+ /* ============================================================================
+  * Helper: Convert NT 100ns interval to Win32 milliseconds
+  *
+@@ -231,7 +253,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObject(
+ {
+     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
++    last_wait_enter(Handle);  /* 7d-9 */
+     DWORD result = WaitForSingleObjectEx(Handle, ms, Alertable);
++    last_wait_leave();  /* 7d-9 */
+     if (wait_log_on())
+         wait_log("NtWaitForSingleObject", Handle, ms, result, t0);
+     return xbox_wait_result_to_ntstatus(result, 1);
+@@ -254,7 +278,9 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
+     (void)WaitMode;
+ 
+     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
++    last_wait_enter(Handle);  /* 7d-9 */
+     result = WaitForSingleObjectEx(Handle, ms, Alertable);
++    last_wait_leave();  /* 7d-9 */
+     if (wait_log_on())
+         wait_log("NtWaitForSingleObjectEx", Handle, ms, result, t0);
+     return xbox_wait_result_to_ntstatus(result, 1);
+@@ -274,7 +300,9 @@ NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
+     /* WaitType: 0 = WaitAll, 1 = WaitAny (matches NT definitions) */
+     bWaitAll = (WaitType == 0) ? TRUE : FALSE;
+ 
++    last_wait_enter(Count ? Handles[0] : NULL);  /* 7d-9 */
+     result = WaitForMultipleObjectsEx(Count, Handles, bWaitAll, ms, Alertable);
++    last_wait_leave();  /* 7d-9 */
+     return xbox_wait_result_to_ntstatus(result, Count);
+ }
+ 
+@@ -302,7 +330,9 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
+     HANDLE hObject = (HANDLE)Object;
+     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
++    last_wait_enter(hObject);  /* 7d-9 */
+     DWORD result = WaitForSingleObjectEx(hObject, ms, Alertable);
++    last_wait_leave();  /* 7d-9 */
+     if (wait_log_on())
+         wait_log("KeWaitForSingleObject", hObject, ms, result, t0);
+     return xbox_wait_result_to_ntstatus(result, 1);
+@@ -326,8 +356,10 @@ NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
+     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
+ 
+     /* Objects[] is an array of PVOID which we treat as HANDLE[] */
++    last_wait_enter(Count ? (HANDLE)Objects[0] : NULL);  /* 7d-9 */
+     DWORD result = WaitForMultipleObjectsEx(Count, (HANDLE*)Objects,
+                                             bWaitAll, ms, Alertable);
++    last_wait_leave();  /* 7d-9 */
+     return xbox_wait_result_to_ntstatus(result, Count);
+ }
+ 
+diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
+index 36739a1..f36a359 100644
+--- a/src/kernel/xbox_memory_layout.c
++++ b/src/kernel/xbox_memory_layout.c
+@@ -2081,6 +2081,14 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
+ typedef struct {
+     uint32_t buf_va;
+     jmp_buf  native;
++    /* 7d-1 (MOH rounds 44/48, portado): clean copy of the callee-saved
++     * registers + esp as they were when this buffer was armed by
++     * setjmp. The guest CRT writes the same values into the buffer
++     * itself (buf+0x00 ebp, +0x04 ebx, +0x08 edi, +0x0C esi, +0x10
++     * esp), so on an intact buffer the two copies agree; the slot copy
++     * lives in host TLS, where the game's heap corruption cannot reach
++     * it. See recomp_guest_longjmp. */
++    uint32_t ebx, edi, esi, ebp, esp;
+ } recomp_jmp_slot;
+ 
+ static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
+@@ -2091,11 +2099,21 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
+     int i;
+ 
+     for (i = 0; i < s_jmp_used; i++)
+-        if (s_jmp[i].buf_va == buf_va)
++        if (s_jmp[i].buf_va == buf_va) {
++            /* The same buffer, re-armed: refresh the clean register
++             * copy -- the buffer is setjmp'd again at a new stack
++             * depth, and a later longjmp must restore THIS setjmp. */
++            s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
++            s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
++            s_jmp[i].esp = g_esp;
+             return &s_jmp[i].native;      /* the same buffer, re-armed */
++        }
+     if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
+         s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
+     s_jmp[s_jmp_used].buf_va = buf_va;
++    s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
++    s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
++    s_jmp[s_jmp_used].esp = g_esp;
+     return &s_jmp[s_jmp_used++].native;
+ }
+ 
+@@ -2111,20 +2129,158 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
+         /* The callee-saved registers and the stack, exactly as the CRT's
+          * longjmp restores them: esp is the setjmp-time esp plus the return
+          * address that setjmp's own ret would have popped. */
+-        g_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
+-        g_edi = *(const uint32_t *)(mem + buf_va + 0x08);
+-        g_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
+-        g_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
+-
+-        /* ebp is a C local in every translated function, and a local modified
+-         * after setjmp is indeterminate once longjmp lands. Hand the resumed
+-         * frame its saved value back through the globals it already reads. */
+-        g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
+-        g_ebp     = g_seh_ebp;
++        uint32_t b_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
++        uint32_t b_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
++        uint32_t b_edi = *(const uint32_t *)(mem + buf_va + 0x08);
++        uint32_t b_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
++        uint32_t b_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
++
++        /* 7d-1 (MOH round 44, portado): validate the buffer against the
++         * setjmp-time slot copy and repair a corrupt one. The buffer's
++         * esp must equal the slot's setjmp-time esp minus 4 (the two
++         * pushes between arming and the CRT setjmp writing the
++         * buffer); the other regs must be identical (PUSH/CALL touch
++         * none of them). Tolerance 0x100 covers any off-by-a-push in
++         * that arithmetic; the observed MOH corruption differs by
++         * ~0x6E69xxxx. On mismatch, restore ALL FIVE regs from the
++         * slot (the true setjmp-time state) and log it. On an intact
++         * buffer this is byte-identical to the old code. Gated on
++         * RECOMP_LONGJMP_GUARD (default 1); =0 restores the old
++         * behavior exactly. The player dup2's stderr to
++         * player-runtime.log, so no log mirror is needed here (unlike
++         * the MOH round 46). */
++        int use_slot = 0;
++        {
++            const char *guard = getenv("RECOMP_LONGJMP_GUARD");
++            if (!guard || atoi(guard) != 0) {
++                int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
++                int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
++                int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
++                int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
++                int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
++                static volatile int s_lj_logged;
++                static volatile int s_lj_bad_logged;
++                if ((d_esp < -0x100 || d_esp > 0x100 ||
++                     d_ebp < -0x100 || d_ebp > 0x100 ||
++                     d_ebx < -0x100 || d_ebx > 0x100 ||
++                     d_edi < -0x100 || d_edi > 0x100 ||
++                     d_esi < -0x100 || d_esi > 0x100)) {
++                    use_slot = 1;
++                    if (s_lj_bad_logged < 40) {
++                        s_lj_bad_logged++;
++                        fprintf(stderr,
++                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
++                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs\n",
++                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
++                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
++                            s_jmp[i].edi, s_jmp[i].esi);
++                        fflush(stderr);
++                    }
++                } else if (s_lj_logged < 5) {
++                    s_lj_logged++;
++                    fprintf(stderr,
++                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
++                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
++                    fflush(stderr);
++                }
++            }
++        }
++        if (use_slot) {
++            g_ebx = s_jmp[i].ebx;
++            g_edi = s_jmp[i].edi;
++            g_esi = s_jmp[i].esi;
++            g_esp = s_jmp[i].esp - 4;
++            g_seh_ebp = s_jmp[i].ebp;
++            g_ebp     = g_seh_ebp;
++        } else {
++            g_ebx = b_ebx;
++            g_edi = b_edi;
++            g_esi = b_esi;
++            g_esp = b_esp;
++
++            /* ebp is a C local in every translated function, and a local modified
++             * after setjmp is indeterminate once longjmp lands. Hand the resumed
++             * frame its saved value back through the globals it already reads. */
++            g_seh_ebp = b_ebp;
++            g_ebp     = g_seh_ebp;
++        }
+ 
+         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
+         longjmp(s_jmp[i].native, value ? (int)value : 1);
+     }
++    /* 7d-1 (MOH round 48, portado): validate the no-slot fallback before
++     * handing the buf to the game's own longjmp. Returning 0 below makes
++     * the generated code call the game's longjmp, which restores
++     * esp/ebp/ebx/esi/edi from the buf and jumps to its saved return
++     * address -- with NO check that the buf is real.
++     *
++     * THE CHECK (same switch as round 44, RECOMP_LONGJMP_GUARD,
++     * default 1; =0 restores the old behavior exactly): a legitimate
++     * buf for these call sites lives on the guest stack -- so buf_va
++     * itself must be inside the main guest stack [XBOX_STACK_BASE,
++     * XBOX_STACK_BASE + XBOX_STACK_SIZE). Only then is the buf read at
++     * all (a buf outside mapped memory must never be dereferenced
++     * here). The buf's saved esp (buf+0x10) must be in the same stack
++     * range and its saved return address (buf+0x14) inside the title
++     * image [g_xbox_image_lo, g_xbox_image_hi). On failure the longjmp
++     * is REFUSED: return 1 ("handled") so the generated code skips the
++     * game's longjmp and the throw falls through to its panic path --
++     * the game's own "no handler" route, which ends in KeBugCheck
++     * instead of a wild jump. On success the old fallback runs, now
++     * with a validated buf. A legitimate buf armed on a worker thread
++     * would be refused and logged; the refusal line names the buf so
++     * the next log discriminates.
++     *
++     * NOT included: the MOH rounds 50/53 fallback to a live pcall
++     * slot. Its take was never proven on a device (the MOH round-50
++     * log only ever exercised the decline), and it carries
++     * game-specific parts (global jmp_buf exclusions, Lua status
++     * write). It stays deferred until the MOH proves a take on-device. */
++    {
++        const char *guard = getenv("RECOMP_LONGJMP_GUARD");
++        if (!guard || atoi(guard) != 0) {
++            const uint32_t stack_lo = XBOX_STACK_BASE;
++            const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
++            uint32_t b_esp = 0, b_eip = 0;
++            int readable = (buf_va >= stack_lo && buf_va < stack_hi);
++            int ok = 0;
++            if (readable) {
++                b_esp = *(const uint32_t *)(mem + buf_va + 0x10);
++                b_eip = *(const uint32_t *)(mem + buf_va + 0x14);
++                ok = (b_esp >= stack_lo && b_esp < stack_hi &&
++                      (g_xbox_image_hi == 0 ||
++                       (b_eip >= g_xbox_image_lo && b_eip < g_xbox_image_hi)));
++            }
++            if (!ok) {
++                static volatile int s_lj_refuse_logged;
++                if (s_lj_refuse_logged < 5) {
++                    s_lj_refuse_logged++;
++                    fprintf(stderr,
++                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp\n",
++                        buf_va, value, readable, b_esp, b_eip);
++                    fflush(stderr);
++                }
++                return 1;
++            }
++        }
++    }
++    /* The silent bypass, now logged (capped): the generated code calls
++     * the game's own longjmp when this function returns 0, and that
++     * path restores esp from buf+0x10 with NO validation and NO log
++     * line. With the guard on, the buf above was validated (stack range
++     * + saved esp/eip) before reaching this fallback, so the guest
++     * longjmp below only runs on a validated buf; with the guard off
++     * (=0) the old unvalidated behavior returns exactly. */
++    {
++        static volatile int s_lj_noslot_logged;
++        if (s_lj_noslot_logged < 5) {
++            s_lj_noslot_logged++;
++            fprintf(stderr,
++                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
++                buf_va, value);
++            fflush(stderr);
++        }
++    }
+     return 0;
+ }
+ 
 diff --git a/src/nv2a/CMakeLists.txt b/src/nv2a/CMakeLists.txt
 index 20075a9..1979c8c 100644
 --- a/src/nv2a/CMakeLists.txt
@@ -1328,358 +1793,3 @@ index 0000000..d0e96dd
 +{
 +    return guest_main ? guest_main() : -1;
 +}
-diff --git a/src/kernel/kernel_bridge.c b/src/kernel/kernel_bridge.c
-index 2c61727..e4c886f 100644
---- a/src/kernel/kernel_bridge.c
-+++ b/src/kernel/kernel_bridge.c
-@@ -2372,12 +2372,44 @@ static void bridge_KeDelayExecutionThread(void)
-  * carried on into whatever the bug check was there to prevent, so the real
-  * failure surfaced later somewhere unrelated. Report the code and stop
-  * pretending the call succeeded.
-+ *
-+ * Android (portado do port MOH, round 49): halt instead of returning. On a
-+ * real Xbox KeBugCheck never returns (BSOD); the old bridge printed and
-+ * returned 0, and the MOH log proves what that costs: after a longjmp
-+ * refusal the game called KeBugCheck(0), the bridge returned 0, luaD_throw
-+ * fell through its int3 padding and returned normally, and ~3600 icalls
-+ * later the render thread's host stack overflowed (SIGSEGV). Gated on
-+ * RECOMP_KEBUGCHECK_HALT (default 1; =0 restores print-and-return). The
-+ * calling thread is parked with Sleep(INFINITE), so the process stays
-+ * alive to share the log. Windows behavior is untouched (xbox_KeBugCheck
-+ * there already exits the process).
-+ * Diferenca para o MOH: sem moh_bridge_logf (o sink de log do app MOH);
-+ * o jogador redireciona o stderr do processo para o arquivo de log, entao
-+ * o fprintf acima ja chega ao log compartilhado.
-  */
-+#ifdef __ANDROID__
-+static void xboxrecomp_kebugcheck_halt(void)
-+{
-+    for (;;) Sleep(0xFFFFFFFFu); /* INFINITE */
-+}
-+#endif
-+
- static void bridge_KeBugCheck(void)
- {
-     fprintf(stderr, "  [KERNEL] *** KeBugCheck: code=0x%08X ***\n",
-             STACK_ARG(0));
-     fflush(stderr);
-+#ifdef __ANDROID__
-+    {
-+        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
-+        if (!e || strcmp(e, "0") != 0) {
-+            fprintf(stderr, "  [KERNEL] KeBugCheck halt: parking guest thread "
-+                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
-+            fflush(stderr);
-+            xboxrecomp_kebugcheck_halt();
-+        }
-+    }
-+#endif
-     g_eax = 0;
- }
- 
-@@ -2388,6 +2420,17 @@ static void bridge_KeBugCheckEx(void)
-             STACK_ARG(0), STACK_ARG(1), STACK_ARG(2),
-             STACK_ARG(3), STACK_ARG(4));
-     fflush(stderr);
-+#ifdef __ANDROID__
-+    {
-+        const char *e = getenv("RECOMP_KEBUGCHECK_HALT");
-+        if (!e || strcmp(e, "0") != 0) {
-+            fprintf(stderr, "  [KERNEL] KeBugCheckEx halt: parking guest thread "
-+                            "(RECOMP_KEBUGCHECK_HALT=0 restores print-and-return)\n");
-+            fflush(stderr);
-+            xboxrecomp_kebugcheck_halt();
-+        }
-+    }
-+#endif
-     g_eax = 0;
- }
- 
-diff --git a/src/kernel/xbox_memory_layout.c b/src/kernel/xbox_memory_layout.c
-index 36739a1..f36a359 100644
---- a/src/kernel/xbox_memory_layout.c
-+++ b/src/kernel/xbox_memory_layout.c
-@@ -2081,6 +2081,14 @@ extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_ebx, g_esi, g_edi;
- typedef struct {
-     uint32_t buf_va;
-     jmp_buf  native;
-+    /* 7d-1 (MOH rounds 44/48, portado): clean copy of the callee-saved
-+     * registers + esp as they were when this buffer was armed by
-+     * setjmp. The guest CRT writes the same values into the buffer
-+     * itself (buf+0x00 ebp, +0x04 ebx, +0x08 edi, +0x0C esi, +0x10
-+     * esp), so on an intact buffer the two copies agree; the slot copy
-+     * lives in host TLS, where the game's heap corruption cannot reach
-+     * it. See recomp_guest_longjmp. */
-+    uint32_t ebx, edi, esi, ebp, esp;
- } recomp_jmp_slot;
- 
- static RECOMP_TLS recomp_jmp_slot s_jmp[RECOMP_JMPBUF_SLOTS];
-@@ -2091,11 +2099,21 @@ jmp_buf *recomp_setjmp_slot(uint32_t buf_va)
-     int i;
- 
-     for (i = 0; i < s_jmp_used; i++)
--        if (s_jmp[i].buf_va == buf_va)
-+        if (s_jmp[i].buf_va == buf_va) {
-+            /* The same buffer, re-armed: refresh the clean register
-+             * copy -- the buffer is setjmp'd again at a new stack
-+             * depth, and a later longjmp must restore THIS setjmp. */
-+            s_jmp[i].ebx = g_ebx; s_jmp[i].edi = g_edi;
-+            s_jmp[i].esi = g_esi; s_jmp[i].ebp = g_ebp;
-+            s_jmp[i].esp = g_esp;
-             return &s_jmp[i].native;      /* the same buffer, re-armed */
-+        }
-     if (s_jmp_used >= RECOMP_JMPBUF_SLOTS)
-         s_jmp_used = RECOMP_JMPBUF_SLOTS - 1;   /* keep the deepest */
-     s_jmp[s_jmp_used].buf_va = buf_va;
-+    s_jmp[s_jmp_used].ebx = g_ebx; s_jmp[s_jmp_used].edi = g_edi;
-+    s_jmp[s_jmp_used].esi = g_esi; s_jmp[s_jmp_used].ebp = g_ebp;
-+    s_jmp[s_jmp_used].esp = g_esp;
-     return &s_jmp[s_jmp_used++].native;
- }
- 
-@@ -2111,20 +2129,158 @@ int recomp_guest_longjmp(uint32_t buf_va, uint32_t value)
-         /* The callee-saved registers and the stack, exactly as the CRT's
-          * longjmp restores them: esp is the setjmp-time esp plus the return
-          * address that setjmp's own ret would have popped. */
--        g_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
--        g_edi = *(const uint32_t *)(mem + buf_va + 0x08);
--        g_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
--        g_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
--
--        /* ebp is a C local in every translated function, and a local modified
--         * after setjmp is indeterminate once longjmp lands. Hand the resumed
--         * frame its saved value back through the globals it already reads. */
--        g_seh_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
--        g_ebp     = g_seh_ebp;
-+        uint32_t b_ebp = *(const uint32_t *)(mem + buf_va + 0x00);
-+        uint32_t b_ebx = *(const uint32_t *)(mem + buf_va + 0x04);
-+        uint32_t b_edi = *(const uint32_t *)(mem + buf_va + 0x08);
-+        uint32_t b_esi = *(const uint32_t *)(mem + buf_va + 0x0C);
-+        uint32_t b_esp = *(const uint32_t *)(mem + buf_va + 0x10) + 4;
-+
-+        /* 7d-1 (MOH round 44, portado): validate the buffer against the
-+         * setjmp-time slot copy and repair a corrupt one. The buffer's
-+         * esp must equal the slot's setjmp-time esp minus 4 (the two
-+         * pushes between arming and the CRT setjmp writing the
-+         * buffer); the other regs must be identical (PUSH/CALL touch
-+         * none of them). Tolerance 0x100 covers any off-by-a-push in
-+         * that arithmetic; the observed MOH corruption differs by
-+         * ~0x6E69xxxx. On mismatch, restore ALL FIVE regs from the
-+         * slot (the true setjmp-time state) and log it. On an intact
-+         * buffer this is byte-identical to the old code. Gated on
-+         * RECOMP_LONGJMP_GUARD (default 1); =0 restores the old
-+         * behavior exactly. The player dup2's stderr to
-+         * player-runtime.log, so no log mirror is needed here (unlike
-+         * the MOH round 46). */
-+        int use_slot = 0;
-+        {
-+            const char *guard = getenv("RECOMP_LONGJMP_GUARD");
-+            if (!guard || atoi(guard) != 0) {
-+                int32_t d_esp = (int32_t)(b_esp - (s_jmp[i].esp - 4));
-+                int32_t d_ebp = (int32_t)(b_ebp - s_jmp[i].ebp);
-+                int32_t d_ebx = (int32_t)(b_ebx - s_jmp[i].ebx);
-+                int32_t d_edi = (int32_t)(b_edi - s_jmp[i].edi);
-+                int32_t d_esi = (int32_t)(b_esi - s_jmp[i].esi);
-+                static volatile int s_lj_logged;
-+                static volatile int s_lj_bad_logged;
-+                if ((d_esp < -0x100 || d_esp > 0x100 ||
-+                     d_ebp < -0x100 || d_ebp > 0x100 ||
-+                     d_ebx < -0x100 || d_ebx > 0x100 ||
-+                     d_edi < -0x100 || d_edi > 0x100 ||
-+                     d_esi < -0x100 || d_esi > 0x100)) {
-+                    use_slot = 1;
-+                    if (s_lj_bad_logged < 40) {
-+                        s_lj_bad_logged++;
-+                        fprintf(stderr,
-+                            "[LONGJMP] corrupt jmp_buf 0x%08X: buf esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X "
-+                            "slot esp=0x%08X ebp=0x%08X ebx=0x%08X edi=0x%08X esi=0x%08X -- restoring setjmp-time regs\n",
-+                            buf_va, b_esp, b_ebp, b_ebx, b_edi, b_esi,
-+                            s_jmp[i].esp, s_jmp[i].ebp, s_jmp[i].ebx,
-+                            s_jmp[i].edi, s_jmp[i].esi);
-+                        fflush(stderr);
-+                    }
-+                } else if (s_lj_logged < 5) {
-+                    s_lj_logged++;
-+                    fprintf(stderr,
-+                        "[LONGJMP] buf 0x%08X ok: esp=0x%08X (slot-4 0x%08X) ebp=0x%08X\n",
-+                        buf_va, b_esp, s_jmp[i].esp - 4, b_ebp);
-+                    fflush(stderr);
-+                }
-+            }
-+        }
-+        if (use_slot) {
-+            g_ebx = s_jmp[i].ebx;
-+            g_edi = s_jmp[i].edi;
-+            g_esi = s_jmp[i].esi;
-+            g_esp = s_jmp[i].esp - 4;
-+            g_seh_ebp = s_jmp[i].ebp;
-+            g_ebp     = g_seh_ebp;
-+        } else {
-+            g_ebx = b_ebx;
-+            g_edi = b_edi;
-+            g_esi = b_esi;
-+            g_esp = b_esp;
-+
-+            /* ebp is a C local in every translated function, and a local modified
-+             * after setjmp is indeterminate once longjmp lands. Hand the resumed
-+             * frame its saved value back through the globals it already reads. */
-+            g_seh_ebp = b_ebp;
-+            g_ebp     = g_seh_ebp;
-+        }
- 
-         s_jmp_used = i + 1;   /* the inner buffers died with their frames */
-         longjmp(s_jmp[i].native, value ? (int)value : 1);
-     }
-+    /* 7d-1 (MOH round 48, portado): validate the no-slot fallback before
-+     * handing the buf to the game's own longjmp. Returning 0 below makes
-+     * the generated code call the game's longjmp, which restores
-+     * esp/ebp/ebx/esi/edi from the buf and jumps to its saved return
-+     * address -- with NO check that the buf is real.
-+     *
-+     * THE CHECK (same switch as round 44, RECOMP_LONGJMP_GUARD,
-+     * default 1; =0 restores the old behavior exactly): a legitimate
-+     * buf for these call sites lives on the guest stack -- so buf_va
-+     * itself must be inside the main guest stack [XBOX_STACK_BASE,
-+     * XBOX_STACK_BASE + XBOX_STACK_SIZE). Only then is the buf read at
-+     * all (a buf outside mapped memory must never be dereferenced
-+     * here). The buf's saved esp (buf+0x10) must be in the same stack
-+     * range and its saved return address (buf+0x14) inside the title
-+     * image [g_xbox_image_lo, g_xbox_image_hi). On failure the longjmp
-+     * is REFUSED: return 1 ("handled") so the generated code skips the
-+     * game's longjmp and the throw falls through to its panic path --
-+     * the game's own "no handler" route, which ends in KeBugCheck
-+     * instead of a wild jump. On success the old fallback runs, now
-+     * with a validated buf. A legitimate buf armed on a worker thread
-+     * would be refused and logged; the refusal line names the buf so
-+     * the next log discriminates.
-+     *
-+     * NOT included: the MOH rounds 50/53 fallback to a live pcall
-+     * slot. Its take was never proven on a device (the MOH round-50
-+     * log only ever exercised the decline), and it carries
-+     * game-specific parts (global jmp_buf exclusions, Lua status
-+     * write). It stays deferred until the MOH proves a take on-device. */
-+    {
-+        const char *guard = getenv("RECOMP_LONGJMP_GUARD");
-+        if (!guard || atoi(guard) != 0) {
-+            const uint32_t stack_lo = XBOX_STACK_BASE;
-+            const uint32_t stack_hi = XBOX_STACK_BASE + XBOX_STACK_SIZE;
-+            uint32_t b_esp = 0, b_eip = 0;
-+            int readable = (buf_va >= stack_lo && buf_va < stack_hi);
-+            int ok = 0;
-+            if (readable) {
-+                b_esp = *(const uint32_t *)(mem + buf_va + 0x10);
-+                b_eip = *(const uint32_t *)(mem + buf_va + 0x14);
-+                ok = (b_esp >= stack_lo && b_esp < stack_hi &&
-+                      (g_xbox_image_hi == 0 ||
-+                       (b_eip >= g_xbox_image_lo && b_eip < g_xbox_image_hi)));
-+            }
-+            if (!ok) {
-+                static volatile int s_lj_refuse_logged;
-+                if (s_lj_refuse_logged < 5) {
-+                    s_lj_refuse_logged++;
-+                    fprintf(stderr,
-+                        "[LONGJMP] refusing garbage buf 0x%08X value=%u (readable=%d esp=0x%08X eip=0x%08X) -- skipping guest longjmp\n",
-+                        buf_va, value, readable, b_esp, b_eip);
-+                    fflush(stderr);
-+                }
-+                return 1;
-+            }
-+        }
-+    }
-+    /* The silent bypass, now logged (capped): the generated code calls
-+     * the game's own longjmp when this function returns 0, and that
-+     * path restores esp from buf+0x10 with NO validation and NO log
-+     * line. With the guard on, the buf above was validated (stack range
-+     * + saved esp/eip) before reaching this fallback, so the guest
-+     * longjmp below only runs on a validated buf; with the guard off
-+     * (=0) the old unvalidated behavior returns exactly. */
-+    {
-+        static volatile int s_lj_noslot_logged;
-+        if (s_lj_noslot_logged < 5) {
-+            s_lj_noslot_logged++;
-+            fprintf(stderr,
-+                "[LONGJMP] no slot for buf 0x%08X value=%u -- falling back to guest longjmp (unvalidated)\n",
-+                buf_va, value);
-+            fflush(stderr);
-+        }
-+    }
-     return 0;
- }
- 
-diff --git a/src/kernel/kernel_rtl.c b/src/kernel/kernel_rtl.c
-index 79a2715..88d5875 100644
---- a/src/kernel/kernel_rtl.c
-+++ b/src/kernel/kernel_rtl.c
-@@ -761,6 +761,32 @@ BOOLEAN __stdcall xbox_RtlTryEnterCriticalSection(PRTL_CRITICAL_SECTION Critical
-     return TRUE;
- }
- 
-+/* 7d-1 (MOH round 5, portado): RECOMP_CS_GUARD (default 1, 0 disables).
-+ * A Leave from a thread that is not the recorded owner is unbalanced:
-+ * on the real Xbox kernel RtlLeaveCriticalSection does not validate
-+ * the owner, but here the pthread unlock by a non-owner fails with
-+ * EPERM while the old code had already cleared the slot owner -- so
-+ * the mutex stayed locked with owner_tid=0 and nobody could name the
-+ * holder. The guard skips the clear and the unlock for such a Leave
-+ * and logs it, so the owner record survives and the culprit is
-+ * visible; the owner thread's own later Leave still releases the lock.
-+ * A Leave on a lock nobody holds is skipped the same way. Only the
-+ * shadow branch needs this: the guest-struct branch above already
-+ * ignores a non-owner Leave. The MOH rounds 6/7 re-entry fast path
-+ * does NOT apply here: the 0.19.0 win32_compat creates the mutex
-+ * always PTHREAD_MUTEX_RECURSIVE, so a re-entering owner TryEnter
-+ * always succeeds, and win32_compat never writes cs->OwningThread,
-+ * so the round-7 check would be dead code. */
-+static int xbox_cs_leave_guard(void)
-+{
-+    static int guard = -1;
-+    if (guard < 0) {
-+        const char* v = getenv("RECOMP_CS_GUARD");
-+        guard = (!v || strcmp(v, "0") != 0) ? 1 : 0;
-+    }
-+    return guard;
-+}
-+
- VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
- {
-     if (g_cs_single_mode == 2 && cs_guest_is_cs((const uint8_t*)CriticalSection)) {
-@@ -789,6 +815,39 @@ VOID __stdcall xbox_RtlLeaveCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
-     {
-     CRITICAL_SECTION* cs = xbox_cs_shadow(CriticalSection);
-     if (cs) {
-+        if (xbox_cs_leave_guard()) {
-+            XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
-+            if (slot && slot->depth > 0 &&
-+                (unsigned long)slot->owner_tid !=
-+                    (unsigned long)GetCurrentThreadId()) {
-+                static int unbalanced_logs = 0;
-+                if (unbalanced_logs < 8) {
-+                    unbalanced_logs++;
-+                    fprintf(stderr, "  [CS] UNBALANCED LEAVE cs=0x%08X"
-+                                    " caller=0x%08X owner_tid=%lu depth=%ld"
-+                                    " -- skipped, lock stays with its owner\n",
-+                            (uint32_t)((uintptr_t)CriticalSection
-+                                     - (uintptr_t)g_xbox_mem_offset),
-+                            g_xbox_kernel_caller,
-+                            slot->owner_tid, slot->depth);
-+                    fflush(stderr);
-+                }
-+                return;
-+            }
-+            if (slot && slot->depth <= 0) {
-+                static int unheld_logs = 0;
-+                if (unheld_logs < 8) {
-+                    unheld_logs++;
-+                    fprintf(stderr, "  [CS] LEAVE on unheld lock cs=0x%08X"
-+                                    " caller=0x%08X -- skipped\n",
-+                            (uint32_t)((uintptr_t)CriticalSection
-+                                     - (uintptr_t)g_xbox_mem_offset),
-+                            g_xbox_kernel_caller);
-+                    fflush(stderr);
-+                }
-+                return;
-+            }
-+        }
-         InterlockedIncrement(&g_cs_leaves);
-         crt_lock_trace("drop", CriticalSection);
-         cs_watch("drop", CriticalSection);
